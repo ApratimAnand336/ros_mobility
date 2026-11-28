@@ -1,0 +1,86 @@
+# PID autotuner (autotune_node, launch arg autotune:=true). See docs/PID_AUTOTUNING.md.
+# The offline harness (tools/autotune_batch.py) reads this same file, so the thresholds
+# validated in simulation are the ones used on the rover. A domain yaml may override any
+# key (real.yaml: apply false, smaller amplitudes).
+#
+# Pipeline: precheck (still, noise) -> drive ID (4 wheels together, steer held at 0)
+#   -> steer ID (4 steer together, drive held at 0) -> fit + SIMC + gate per joint
+#   -> apply (live, bumpless) -> verify step per loop kind -> keep or roll back
+#   -> report JSON + candidate YAML in output_dir.
+autotune:
+  ros__parameters:
+    update_rate: 100.0          # Hz, setpoint publishing and the fit sample time
+    apply: true                 # false = identify + report only, gains untouched
+    verify: true                # run the verification step after applying
+    verify_baseline: true       # also run it with the current gains first; new gains that
+                                # miss the absolute limits pass if no worse than the old
+                                # ones (rough plants: Unity's faceted wheels, terrain)
+    loops: [drive, steer]
+    max_duration: 90.0          # s, hard cap on the whole run (target: 60)
+    wait_timeout: 30.0          # s to wait for feedback + controller "running" (arm it!)
+    precheck_time: 2.0          # s held still: freshness, noise level
+    sat_abort_time: 0.5         # s of |u| >= 0.98 on any joint during a run -> abort
+    consistency_tol: 0.3        # wheel K / tau / delay vs. the median of the 4 -> rejected
+    drive_common_mode: true     # drive: fit mean duty -> mean speed of the 4 wheels and give
+                                # them one gain set. On the ground the chassis couples the
+                                # wheels (Gazebo: per-wheel fits saw K~2 instead of ~16).
+                                # false = per wheel (only meaningful with wheels in the air)
+    output_dir: ""              # "" = ~/.ros/mobility_autotune
+
+    gate:
+      r2_min: 0.8               # held-out fit quality
+      cond_max: 1000.0
+      snr_min: 4.0              # std(y) / noise at rest
+      max_delay: 0.25           # s, delay search range
+      ms_max: 1.5               # nominal peak sensitivity (GM >= 3, PM >= 39 deg)
+      ms_max_perturbed: 2.0     # with K x k_perturb and delay x theta_perturb (+1 hold)
+      k_perturb: 1.3
+      nonlinear_gain_margin: 0.0  # experimental, off: simulate the move with the gains x
+                                  # this on the model (did not catch the EKF-path limit cycle)
+      theta_perturb: 1.5
+      tc_min: 0.03              # s, floor on the closed-loop time constant
+      tc_ratios: [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 12.0]
+      bound_lo: 0.02            # kp, ki within [bound_lo, bound_hi] x current gains
+      bound_hi: 4.0
+      bound_hi_consistent: 10.0 # a joint refused ONLY by bound_hi gets up to this x when its
+      r2_consistent: 0.95       # model agrees with the other wheels and fits this well
+                                # (the defaults may be poor: Gazebo's steer ki 0.5)
+      two_dof: true             # also set the PID's 2-DOF reference (ref_delay, ref_tau)
+                                # from the identified delay and lag: no ramp windup
+      friction_ff: false        # steer friction feedforward kf = kf_frac x identified friction.
+                                # Off here: with delay (rover 20 Hz/EKF path) it can sustain a
+                                # relay + delay limit cycle on high-friction joints (harness).
+                                # unity.yaml turns it on (setpoint mode: loop delay ~0).
+      kf_frac: 0.7              # kept below the friction: it can't move a parked joint alone
+      kf_band: 0.005            # rad: no push inside this error
+      predictor: false          # drive: Smith predictor on the identified delay (pid.py
+                                # sp_*). For loops behind a slow, measured link; see §13.9
+      ti_rules: [simc, slow, slower]   # integral strength ladder, strongest first
+
+    drive:                      # rad/s
+      amps: [1.0, 2.0, 3.0]     # +a/-a steps, several sizes (separates gain from friction)
+      hold: 1.2
+      max_amp: 4.0
+      rate: 0.0                 # rad/s^2 ramp for the ID steps, 0 = steps
+      max_track_error: 3.0      # rad/s for > 0.5 s -> abort
+      verify_amp: 1.5
+      verify_hold: 2.0
+      verify_rate: 5.0          # rad/s^2, like swerve_kinematics' speed ramp
+      band: 0.1                 # rad/s, settling band
+      overshoot_max: 0.10       # fraction of the move
+    steer:                      # rad
+      amps: [0.3, 0.5]          # large enough vs the 8-bit steer encoder (0.025 rad/count):
+                                # 0.2/0.35 gave a marginal fit on the bench (R2 0.79-0.91),
+                                # 0.3/0.5 with 1.5 s holds gave 0.93-0.95
+      rates: [0.5, 1.5]         # rad/s, one per amplitude (two speeds: gain vs friction)
+      hold: 1.5
+      max_amp: 0.6
+      max_track_error: 0.4      # rad for > 0.5 s -> abort
+      verify_amp: 0.3
+      verify_hold: 3.0          # long enough to see hunting when parked
+      verify_rate: 1.0          # rad/s
+      band: 0.05                # rad (~2.9 deg, inside the 3 deg acceptance tolerance)
+      overshoot_abs_max: 0.06   # rad
+      ladder: tc_first          # stiffest P first, weakest I allowed (friction-dominated)
+      hold_jitter_max: 0.0087   # rad (0.5 deg): parked back-and-forth, as scripted_drive's
+                                # hold test; checked on the model with stiction

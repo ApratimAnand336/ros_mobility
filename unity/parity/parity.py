@@ -21,11 +21,26 @@ WHEELS = ["fl", "fr", "bl", "br"]
 
 
 def make_controller():
+    # Steer loops and br_drive use the 2-DOF reference (ref_delay/ref_tau); the other
+    # drive loops stay classic, so both code paths are compared.
     steer = PIDGains(kp=1.8, ki=0.8, kd=0.08, kr=0.15, i_limit=0.4, deadzone=0.004,
-                     d_filter_tau=0.01, slew_rate=40.0)
+                     d_filter_tau=0.01, slew_rate=40.0, ref_delay=0.03, ref_tau=0.02)
     drive = PIDGains(kp=0.1, ki=0.6, kv=0.0625, ks=0.03, i_limit=0.4, hold_i_limit=0.3)
     over = {"br_drive": PIDGains(kp=0.35, ki=0.5, kv=0.06, ks=0.02, i_limit=0.4,
-                                 out_limit=0.8)}
+                                 out_limit=0.8, ref_delay=0.07, ref_tau=0.08),
+            "fr_drive": PIDGains(kp=0.1, ki=0.6, kv=0.0625, ks=0.03, i_limit=0.4,
+                                 hold_i_limit=0.3, ref_tau=0.05),   # lag only, no delay
+            # friction feedforward on two steer joints (the others stay without it)
+            "fl_steer": PIDGains(kp=1.5, ki=0.6, kd=0.05, kr=0.15, i_limit=0.4,
+                                 deadzone=0.004, d_filter_tau=0.01, ref_delay=0.02,
+                                 ref_tau=0.01, kf=0.1, kf_band=0.01),
+            "br_steer": PIDGains(kp=1.2, ki=0.5, kr=0.15, i_limit=0.4, kf=0.08,
+                                 kf_band=0.0),
+            # Smith predictor on two drive joints (with and without 2-DOF), fl/bl stay off
+            "fl_drive": PIDGains(kp=0.25, ki=2.0, kv=0.0625, ks=0.03, i_limit=0.4,
+                                 hold_i_limit=0.3, sp_K=13.0, sp_tau=0.12, sp_delay=0.08),
+            "bl_drive": PIDGains(kp=0.2, ki=1.5, kv=0.0625, i_limit=0.4, ref_delay=0.01,
+                                 ref_tau=0.1, sp_K=12.0, sp_tau=0.1, sp_delay=0.0333)}
     return WheelController(WHEELS, steer, drive, cos_scaling=True, per_joint_gains=over,
                            steer_release=0.035)
 

@@ -1,0 +1,6 @@
+# Loaded after unity.yaml when unity_control:=effort (launch). Effort mode stands in for the
+# rover's PC-side loop, so it follows the rover's rules (2026-11-28):
+autotune:
+  ros__parameters:
+    gate:
+      friction_ff: false     # the steer friction push can limit-cycle with loop delay

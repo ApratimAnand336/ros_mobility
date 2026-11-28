@@ -27,5 +27,6 @@ setup(
         "wheel_controller = mobility_ros.wheel_controller_node:main",
         "wheel_odometry = mobility_ros.wheel_odometry_node:main",
         "scripted_drive = mobility_ros.scripted_drive:main",
+        "autotune = mobility_ros.autotune_node:main",
     ]},
 )

@@ -1,112 +1,242 @@
 #!/usr/bin/python3
-"""Real rover: effort u -> PWM duty -> CAN frames to the motor MCU (SmartElex 30D drivers).
+"""Real rover adapter, speaking the elec subdivision's mobility interface (rover_elec_ros2_2027).
 
-Feedback: the EKF already fuses the encoders, so this node only re-maps the EKF's
-  topics into /mobility/joint_states (joints.* map: topic, name, field, sign, offset).
-Actuation: per joint  d = shape_duty(cmd_sign * u, deadband, max_duty)  then
-  can_protocol.encode_duties -> drive frame + steer frame at update_rate,
-  heartbeat at heartbeat_rate. Zero frames on disarm (u = 0 from the controller),
-  watchdog, and shutdown.
+It replaces the elec team's `rover_mobility/mobility_node` (their kinematics + EKF + PID)
+and talks to their `mobility_can` + `can_controller`, which own the CAN bus. See
+elec_protocol.py for the full chain and docs/ELEC_INTERFACE.md for the reasoning.
 
-backend: socketcan (real bus, needs python-can) | virtual (python-can in-process bus) |
-         dryrun (no python-can; logs frames, for bench checks without hardware)
+Feedback (raw encoder counts -> canonical /mobility/joint_states):
+  /encoder_data_{FL,FR,BL,BR}  can_interfaces/MobilityData{FL,..}
+      explicit_mag_<w>   absolute steering angle, counts (steer.mag_counts_per_rev)
+      explicit_quad_<w>  steering quadrature, counts (steer.quad_counts_per_rev)
+      explicit_imu_<w>   steering rate, raw (steer.imu_scale -> rad/s)
+      drive_quad_<w>     drive counter, free-running (drive.counter_bits, drive.ticks_per_rev)
+  /sensor_check_<w>  Int8MultiArray [mag_ok, imu_ok]: a down sensor is left out of the EKF
+  /ls_<w>            Int8MultiArray [switch, reserved]: logged, reserved for homing
+  Steering: mag + quad + imu fused by SteerEstimator (the elec EKF, in rad).
+  Drive: wheel speed from the counter over drive.velocity_window.
+
+Actuation (u in [-1, 1] -> /drive_command, can_interfaces/DriveCommand):
+  d = shape_duty(cmd_sign * u, deadband, max_duty); direction = d > 0; pwm = |d| * pwm_max
+  arrays in command_order (mobility_can sends index i to node [FR, FL, BR, BL][i]).
+  Zero commands on e-stop, controller silence (effort_timeout) and shutdown.
+
+Steering zero calibration (wheels straight, then):
+  ros2 param set /can_adapter zero_steer all      # or fl / fr / bl / br
+  The new offsets are logged; copy them into real.yaml (wheels.<w>.mag_offset / quad_offset).
+
+backend: elec (needs can_interfaces built from rover_elec_ros2_2027 and sourced)
+         dryrun (no can_interfaces: logs the commands, no feedback; the controller stays
+                 in feedback_stale)
 """
-from std_msgs.msg import Bool
+import math
 
+from rcl_interfaces.msg import SetParametersResult
+from std_msgs.msg import Bool, Int8MultiArray
+
+from mobility_core.estimators import SteerEstimator, TickVelocity
 from mobility_ros import common as C
 
 from .base import AdapterBase
-from .can_protocol import CanConfig, encode_duties, encode_heartbeat, shape_duty
+from .elec_protocol import counts_to_rad, duty_to_dir_pwm, field, shape_duty
 
-
-def _as_int(v):
-    """Accept 257, "257" or "0x101" (YAML hex may arrive as a string)."""
-    return v if isinstance(v, int) else int(str(v), 0)
+WHEELS = ("fl", "fr", "bl", "br")
 
 
 class CanAdapter(AdapterBase):
     def __init__(self):
         super().__init__("can_adapter", default_rate=100.0)
-        self.cfg = CanConfig(
-            drive_id=_as_int(C.param(self, "can.drive_id", "0x101")),
-            steer_id=_as_int(C.param(self, "can.steer_id", "0x102")),
-            heartbeat_id=_as_int(C.param(self, "can.heartbeat_id", "0x100")),
-            extended_id=bool(C.param(self, "can.extended_id", False)),
-            duty_scale=float(C.param(self, "can.duty_scale", 32767.0)),
-            little_endian=bool(C.param(self, "can.little_endian", True)))
-        self.backend = C.param(self, "can.backend", "dryrun")
-        self.channel = C.param(self, "can.channel", "can0")
-        self.order = list(C.param(self, "command_order", list(self.geo.names)))
-        self.max_duty = float(C.param(self, "max_duty", 0.9))
-        self.deadband = {j: float(C.param(self, f"joints.{j}.deadband",
-                                          C.param(self, "deadband", 0.05)))
+        p = lambda n, d: C.param(self, n, d)  # noqa: E731
+        self.backend = p("backend", "elec")
+        self.order = [w.lower() for w in p("command_order", ["fr", "fl", "br", "bl"])]
+        if sorted(self.order) != sorted(WHEELS):
+            raise ValueError(f"command_order must list fl, fr, bl, br once each, got {self.order}")
+        self.pwm_max = int(p("pwm_max", 127))
+        self.max_duty = float(p("max_duty", 0.9))
+        self.deadband = {j: float(p(f"joints.{j}.deadband", p("deadband", 0.05)))
                          for j in self.geo.joints}
-        self.bus = self._open_bus()
-        self.estop = False
-        self.counter = 0
-        self.create_subscription(Bool, C.ESTOP, self._on_estop, C.STATE_SUB)
-        self.start_joint_state_ingest()
-        self.create_timer(1.0 / self.rate, self.step)
-        self.create_timer(1.0 / C.param(self, "heartbeat_rate", 20.0), self.heartbeat)
+        # steering sensors
+        self.mag_cpr = float(p("steer.mag_counts_per_rev", 256.0))
+        self.quad_cpr = float(p("steer.quad_counts_per_rev", 256.0))
+        self.imu_scale = float(p("steer.imu_scale", 2.0 * math.pi / 256.0))
+        self.use = (bool(p("steer.use_mag", True)), bool(p("steer.use_quad", True)),
+                    bool(p("steer.use_imu", True)))
+        ekf = dict(t_motor=p("steer.t_motor", 0.15), q_diag=list(p("steer.q_diag", [0.001, 0.01])),
+                   r_diag=list(p("steer.r_diag", [0.05, 0.02, 0.01])))
+        # drive sensor
+        self.ticks_per_rev = float(p("drive.ticks_per_rev", 1024.0))
+        bits = int(p("drive.counter_bits", 16))
+        window = float(p("drive.velocity_window", 0.1))
+        # per-wheel calibration (counts)
+        self.mag_off = {w: float(p(f"wheels.{w}.mag_offset", 0.0)) for w in WHEELS}
+        self.quad_off = {w: float(p(f"wheels.{w}.quad_offset", 0.0)) for w in WHEELS}
 
-    def _open_bus(self):
-        if self.backend == "dryrun":
-            self.get_logger().warn("CAN backend = dryrun: frames are only logged")
-            return None
+        self.est = {w: SteerEstimator(**ekf) for w in WHEELS}
+        self.vel_est = {w: TickVelocity(bits, window, max_age=self.source_timeout) for w in WHEELS}
+        self.z = {w: None for w in WHEELS}             # newest (mag, quad, imu) rad, rad/s
+        self.raw = {w: None for w in WHEELS}           # newest raw (mag, quad) counts
+        self.health = {w: [1, 1] for w in WHEELS}      # [mag_ok, imu_ok]
+        self.limit = {w: 0 for w in WHEELS}
+        self.pending_zero = set()
+        self.last_step = None
+        self.estop = False
+
+        self.create_subscription(Bool, C.ESTOP, self._on_estop, C.STATE_SUB)
+        self.zero_param = p("zero_steer", "")
+        self.add_on_set_parameters_callback(self._on_params)
+        self.DriveCommand = None
+        if self.backend == "elec":
+            self._connect_elec(p)
+        elif self.backend == "dryrun":
+            self.get_logger().warn("backend = dryrun: commands are only logged, no feedback")
+        else:
+            raise ValueError(f"backend must be elec or dryrun, got {self.backend!r}")
+        self.create_timer(1.0 / self.rate, self.step)
+
+    # -- wiring --------------------------------------------------------------
+    def _connect_elec(self, p):
         try:
-            import can   # python-can, only needed on the real rover
+            import can_interfaces.msg as cim
         except ImportError as e:
-            raise RuntimeError("python-can not installed: `pip install python-can` "
-                               "(or set can.backend:=dryrun)") from e
-        bus = can.interface.Bus(channel=self.channel, interface=self.backend)
-        self.get_logger().info(f"CAN bus open: {self.backend}:{self.channel}")
-        return bus
+            raise RuntimeError(
+                "can_interfaces not found. Build it from rover_elec_ros2_2027 (src/can_interfaces) "
+                "and source that workspace, or set can_adapter backend:=dryrun") from e
+        self.DriveCommand = cim.DriveCommand
+        cmd_topic = p("command_topic", "/drive_command")
+        self.cmd_pub = self.create_publisher(self.DriveCommand, cmd_topic, 10)
+        fb_topic = p("feedback_topic", "/encoder_data_{W}")
+        fb_type = p("feedback_type", "MobilityData{W}")
+        sc_topic = p("sensor_check_topic", "/sensor_check_{w}")
+        ls_topic = p("limit_switch_topic", "/ls_{w}")
+        subs = []
+        for w in WHEELS:
+            fmt = dict(W=w.upper(), w=w)
+            typ = getattr(cim, fb_type.format(**fmt), None)
+            if typ is None:
+                raise RuntimeError(f"can_interfaces has no message {fb_type.format(**fmt)}")
+            t = fb_topic.format(**fmt)
+            self.create_subscription(typ, t, lambda m, w=w: self._on_encoder(w, m), 10)
+            subs.append(t)
+            if sc_topic:
+                self.create_subscription(Int8MultiArray, sc_topic.format(**fmt),
+                                         lambda m, w=w: self._on_health(w, m), 10)
+            if ls_topic:
+                self.create_subscription(Int8MultiArray, ls_topic.format(**fmt),
+                                         lambda m, w=w: self._on_limit(w, m), 10)
+        self.get_logger().info(f"elec interface: commands -> {cmd_topic} (order {self.order}), "
+                               f"feedback <- {subs}")
+
+    # -- feedback ------------------------------------------------------------
+    def _on_encoder(self, w, msg):
+        now = self.get_clock().now()
+        t = now.nanoseconds * 1e-9
+        mag, quad = field(msg, "explicit_mag", w), field(msg, "explicit_quad", w)
+        imu, dq = field(msg, "explicit_imu", w), field(msg, "drive_quad", w)
+        if mag is not None and quad is not None:
+            self.raw[w] = (float(mag), float(quad))
+            self.z[w] = (counts_to_rad(mag, self.mag_cpr, self.mag_off[w]),
+                         counts_to_rad(quad, self.quad_cpr, self.quad_off[w]),
+                         None if imu is None else float(imu) * self.imu_scale)
+            self.src_time[f"{w}_steer"] = now
+        if dq is not None:
+            self.vel_est[w].add(t, dq)
+            self.src_time[f"{w}_drive"] = now
+        if (mag is not None and quad is not None) or dq is not None:
+            self.new_data = True
+
+    def _on_health(self, w, msg):
+        if len(msg.data) >= 2:
+            new = [int(msg.data[0]), int(msg.data[1])]
+            if new != self.health[w]:
+                self.get_logger().warn(f"{w}: sensor health mag={new[0]} imu={new[1]}")
+            self.health[w] = new
+
+    def _on_limit(self, w, msg):
+        if msg.data:
+            v = int(msg.data[0])
+            if v and not self.limit[w]:
+                self.get_logger().info(f"{w}: steering limit switch triggered")
+            self.limit[w] = v
+
+    # -- zero calibration ----------------------------------------------------
+    def _on_params(self, params):
+        for prm in params:
+            if prm.name == "zero_steer" and prm.value:
+                v = str(prm.value).lower()
+                if v not in WHEELS + ("all",):
+                    return SetParametersResult(successful=False, reason="use fl, fr, bl, br or all")
+                self.pending_zero |= set(WHEELS) if v == "all" else {v}
+        return SetParametersResult(successful=True)
+
+    def _apply_zero(self):
+        for w in sorted(self.pending_zero):
+            if self.raw[w] is None:
+                self.get_logger().warn(f"{w}: zero requested but no encoder data yet, ignored")
+                continue
+            self.mag_off[w], self.quad_off[w] = self.raw[w]
+            self.est[w].reset(0.0)
+            self.z[w] = None
+            self.get_logger().info(f"{w}: steering zeroed. Put in real.yaml: wheels.{w}: "
+                                   f"{{mag_offset: {self.raw[w][0]:g}, quad_offset: {self.raw[w][1]:g}}}")
+        self.pending_zero.clear()
+
+    # -- main tick -----------------------------------------------------------
+    def step(self):
+        now = self.get_clock().now()
+        t = now.nanoseconds * 1e-9
+        dt = 0.0 if self.last_step is None else t - self.last_step
+        self.last_step = t
+        if self.pending_zero:
+            self._apply_zero()
+        for w in WHEELS:
+            est = self.est[w]
+            est.predict(dt)
+            if self.z[w] is not None:
+                mag_ok, imu_ok = self.health[w]
+                trust = (self.use[0] and mag_ok, self.use[1], self.use[2] and imu_ok)
+                est.update(self.z[w], trust)
+                self.z[w] = None
+            s, d = self.maps[f"{w}_steer"], self.maps[f"{w}_drive"]
+            if est.initialised:
+                self.pos[s.canonical] = s.to_canonical(est.theta)
+                self.vel[s.canonical] = s.rate_to_canonical(est.theta_dot)
+            r = self.vel_est[w].rate(t)
+            if r is not None:
+                self.vel[d.canonical] = d.rate_to_canonical(r * 2.0 * math.pi / self.ticks_per_rev)
+        self.publish_joint_states()
+        self.send(self.current_effort())
+
+    # -- actuation -----------------------------------------------------------
+    def commands(self, u):
+        """-> (drive_dir, drive_pwm, steer_dir, steer_pwm), each in command_order."""
+        out = ([], [], [], [])
+        for w in self.order:
+            for j, (di, pi) in ((f"{w}_drive", (0, 1)), (f"{w}_steer", (2, 3))):
+                uj = 0.0 if self.estop else u[j]
+                duty = shape_duty(self.maps[j].cmd_sign * uj, self.deadband[j], self.max_duty)
+                direction, pwm = duty_to_dir_pwm(duty, self.pwm_max)
+                out[di].append(direction)
+                out[pi].append(pwm)
+        return out
+
+    def send(self, u):
+        ddir, dpwm, sdir, spwm = self.commands(u)
+        if self.DriveCommand is None:
+            self.get_logger().info(f"drive_command (order {self.order}) drive dir {ddir} pwm {dpwm} "
+                                   f"| steer dir {sdir} pwm {spwm}", throttle_duration_sec=1.0)
+            return
+        msg = self.DriveCommand()
+        msg.drive_direction, msg.drive_pwm = ddir, dpwm
+        msg.explicit_direction, msg.explicit_pwm = sdir, spwm
+        self.cmd_pub.publish(msg)
 
     def _on_estop(self, msg):
         self.estop = msg.data
 
-    def _send(self, arb_id, data, always_log=False):
-        if self.bus is None:
-            text = f"CAN tx 0x{arb_id:03X} [{data.hex(' ')}]"
-            if always_log:
-                self.get_logger().info(text)
-            else:
-                self.get_logger().info(text, throttle_duration_sec=1.0)
-            return
-        import can
-        try:
-            self.bus.send(can.Message(arbitration_id=arb_id, data=data,
-                                      is_extended_id=self.cfg.extended_id))
-        except can.CanError as e:
-            self.get_logger().error(f"CAN send failed: {e}", throttle_duration_sec=1.0)
-
-    def duties(self, u):
-        steer, drive = [], []
-        for w in self.order:
-            for j, out in ((f"{w}_steer", steer), (f"{w}_drive", drive)):
-                uj = 0.0 if self.estop else u[j]
-                out.append(shape_duty(self.maps[j].cmd_sign * uj, self.deadband[j],
-                                      self.max_duty))
-        return steer, drive
-
-    def step(self):
-        self.publish_joint_states()
-        steer, drive = self.duties(self.current_effort())
-        self._send(self.cfg.drive_id, encode_duties(self.cfg, drive))
-        self._send(self.cfg.steer_id, encode_duties(self.cfg, steer))
-
-    def heartbeat(self):
-        active = any(abs(v) > 0.0 for v in self.current_effort().values())
-        self.counter = (self.counter + 1) & 0xFF
-        self._send(self.cfg.heartbeat_id, encode_heartbeat(self.counter, active, self.estop))
-
     def on_shutdown(self):
-        zero = encode_duties(self.cfg, [0.0] * 4)
+        zero = {j: 0.0 for j in self.geo.joints}
         for _ in range(3):
-            self._send(self.cfg.drive_id, zero, always_log=True)
-            self._send(self.cfg.steer_id, zero, always_log=True)
-        if self.bus is not None:
-            self.bus.shutdown()
+            self.send(zero)
 
 
 def main():

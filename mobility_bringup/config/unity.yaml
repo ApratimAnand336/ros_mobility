@@ -25,6 +25,23 @@ unity_adapter:
     output_mode: normalized          # u in [-1, 1]; MobilityBridge applies the motor model in
                                      # Unity at 200 Hz (torque = N*m from this node, not used)
     command_order: [fl, fr, bl, br]
+    # lockstep:=true (unity_control:=effort): Unity steps physics only when this node
+    # answers; ROS time = Unity physics time. Link presets: config/link_<name>.yaml.
+    max_step: 0.01              # s of physics per exchange at most (/clock granularity)
+    physics_dt: 0.005           # Unity physics step (RoverSolverSettings), for event matching
+    reply_timeout: 0.2          # wall s to wait for wheel_controller's answer per sample
+    link:                       # zero link (every value 0); link:=rover etc. override
+      fb_rate: 100.0            # Hz, = the controller's update_rate
+      fb_delay: 0.0
+      fb_jitter: 0.0
+      fb_drop: 0.0
+      cmd_delay: 0.0
+      cmd_jitter: 0.0
+      cmd_drop: 0.0
+      steer_quant: 0.0
+      drive_vel_mode: instant
+      vel_noise: 0.0
+      seed: 1
     # Only used if output_mode: torque. In normalized mode the motor constants live in
     # MobilityBridge (inspector) and must match these.
     drive_motor: {v_bus: 24.0, gear_ratio: 50.0, kt: 0.03, ke: 0.03, resistance: 0.5, max_torque: 300.0}
@@ -41,3 +58,21 @@ unity_adapter:
       fr_drive: {name: fr_drive}
       bl_drive: {name: bl_drive}
       br_drive: {name: br_drive}
+
+# PID autotuner in Unity (autotune:=true; setpoint mode by default: the loops run inside
+# Unity's physics, so the loop delay is ~0). Unity's wheel hulls scrub ~0.14 duty when
+# steering: without a friction push the tuned (delay-tolerant) steer gains stall short of
+# target on large sweeps. In setpoint mode the push is safe (no delay to sustain a limit
+# cycle). The launch forces it off for unity_control:=effort (2026-11-28), like the rover.
+autotune:
+  ros__parameters:
+    wait_timeout: 60.0
+    gate:
+      friction_ff: true
+    steer:
+      # Unity's steering moves in stick-slip against its scrub, which a linear model can
+      # never fit well (held-out R2 0.70-0.89 run to run). Accept fits down to 0.65 here;
+      # the verification on the plant, the baseline comparison and the rollback still apply.
+      # (Decided 2026-11-26; the other domains keep 0.8.)
+      r2_min: 0.65
+

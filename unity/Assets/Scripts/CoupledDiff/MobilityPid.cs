@@ -2,6 +2,9 @@ using System;
 
 /// <summary>
 /// C# port of ros_mobility's mobility_core/pid.py and controller.py (the 8 wheel loops),
+/// including the opt-in 2-DOF reference (ref_delay / ref_tau, 2026-11-25), friction
+/// feedforward (kf / kf_band, 2026-11-26) and Smith predictor (sp_K / sp_tau / sp_delay,
+/// 2026-11-27),
 /// line for line, so Unity can run the *same* controller inside its physics step.
 ///
 /// Why it exists: over ROS-TCP, messages reach Unity once per rendered frame. In the
@@ -31,6 +34,13 @@ namespace Mobility
         public double slew_rate;
         public double deadzone;
         public double zero_setpoint_eps = 1e-3;
+        public double ref_delay;          // s, 2-DOF reference delay (0 and ref_tau 0 = off)
+        public double ref_tau;            // s, 2-DOF reference lag
+        public double kf;                 // duty, friction feedforward * sign(error) (0 = off)
+        public double kf_band = 0.005;    // |error| at or below this: no friction push
+        public double sp_K;               // Smith predictor model gain (0 = off)
+        public double sp_tau;             // s, model lag
+        public double sp_delay;           // s, loop delay the predictor compensates
         public bool angular;
 
         public PidGains Clone() => (PidGains)MemberwiseClone();
@@ -66,6 +76,12 @@ namespace Mobility
         public bool saturated;
         double prevMeas;
         bool havePrev;
+        // 2-DOF reference (see Reference): delayed setpoints, oldest first; null = restart.
+        System.Collections.Generic.List<double> refBuf;
+        double refVal;
+        // Smith predictor (pid.py): delay-free model output and its history; null = restart.
+        System.Collections.Generic.List<double> spBuf;
+        double spY0;
 
         public Pid(PidGains gains) { g = gains; Reset(); }
 
@@ -73,6 +89,35 @@ namespace Mobility
         {
             integral = 0.0; havePrev = false; prevMeas = 0.0;
             dState = 0.0; output = 0.0; saturated = false; error = 0.0;
+            refBuf = null; refVal = 0.0;
+            spBuf = null; spY0 = 0.0;
+        }
+
+        /// <summary>
+        /// 2-DOF reference (pid.py _reference): the setpoint delayed by ref_delay, then a
+        /// first-order lag ref_tau. P and I act on (reference - measurement); feedforward
+        /// keeps the raw setpoint. Off (classic PID) when both are 0.
+        /// </summary>
+        double Reference(double setpoint, double dt)
+        {
+            int n = (int)Math.Round(g.ref_delay / dt);        // banker's rounding, as Python
+            if (refBuf == null)
+            {
+                refBuf = new System.Collections.Generic.List<double>();
+                for (int i = 0; i < n + 1; i++) refBuf.Add(setpoint);
+                refVal = setpoint;
+            }
+            refBuf.Add(setpoint);
+            while (refBuf.Count > n + 1) refBuf.RemoveAt(0);
+            double delayed = refBuf[0];
+            if (g.ref_tau > 0.0)
+            {
+                double a = dt / (g.ref_tau + dt);
+                double diff = g.angular ? MathUtil.WrapAngle(delayed - refVal) : delayed - refVal;
+                refVal += a * diff;
+            }
+            else refVal = delayed;
+            return refVal;
         }
 
         /// <param name="measuredRate">NaN = not available: finite-difference the measurement.</param>
@@ -81,7 +126,21 @@ namespace Mobility
         {
             if (dt <= 0.0 || !double.IsFinite(setpoint) || !double.IsFinite(measurement))
                 return output;
-            double e = setpoint - measurement;
+            double reference = setpoint;
+            if (g.ref_delay > 0.0 || g.ref_tau > 0.0) reference = Reference(setpoint, dt);
+            if (g.sp_K > 0.0)
+            {
+                // Smith predictor: feed back measurement + (model now - model one delay ago).
+                if (spBuf == null)
+                {
+                    int n0 = (int)Math.Round(g.sp_delay / dt);
+                    spY0 = measurement;
+                    spBuf = new System.Collections.Generic.List<double>();
+                    for (int i = 0; i < n0 + 1; i++) spBuf.Add(measurement);
+                }
+                measurement = measurement + (spY0 - spBuf[0]);
+            }
+            double e = reference - measurement;
             if (g.angular) e = MathUtil.WrapAngle(e);
             if (Math.Abs(e) < g.deadzone) e = 0.0;
             error = e;
@@ -101,6 +160,8 @@ namespace Mobility
 
             double sign = Math.Abs(setpoint) < g.zero_setpoint_eps ? 0.0 : (setpoint >= 0.0 ? 1.0 : -1.0);
             double ff = g.kv * setpoint + g.ks * sign + g.kr * setpointRate;
+            // Friction feedforward (pid.py _fc): kf * sign(e) outside kf_band, kf < friction.
+            if (g.kf > 0.0 && Math.Abs(e) > g.kf_band) ff += e >= 0.0 ? g.kf : -g.kf;
             double p = g.kp * e;
 
             // Conditional integration: skip if it would push a saturated output further.
@@ -120,6 +181,14 @@ namespace Mobility
                 u = MathUtil.Clamp(u, output - step, output + step);
             }
             output = u;
+            if (g.sp_K > 0.0)
+            {
+                double a = g.sp_tau > 0.0 ? Math.Exp(-dt / g.sp_tau) : 0.0;
+                spY0 = a * spY0 + (1.0 - a) * g.sp_K * u;
+                spBuf.Add(spY0);
+                int n = (int)Math.Round(g.sp_delay / dt);
+                while (spBuf.Count > n + 1) spBuf.RemoveAt(0);
+            }
             return u;
         }
     }

@@ -20,6 +20,8 @@ DIAGNOSTICS = "/mobility/diagnostics"
 # Remote execution of the 8 loops (Unity runs them inside its physics step):
 CONTROLLER_CONFIG = "/mobility/controller_config"   # String, JSON: resolved gains
 CONTROLLER_ENABLE = "/mobility/controller_enable"   # Bool: state == running
+# Always published by wheel_controller (latched): the resolved per-joint gains, JSON.
+CONTROLLER_GAINS = "/mobility/controller_gains"
 
 # Publishers of state-like topics (mode, e-stop) are latched so late joiners get the
 # last value. Subscribers use plain RELIABLE/VOLATILE, which matches *any* publisher

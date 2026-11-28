@@ -39,3 +39,10 @@ gazebo_adapter:
 scripted_drive:
   ros__parameters:
     start_delay: 15.0           # s of sim time: let spawn + controller switch finish
+
+# PID autotuner in Gazebo (autotune:=true include_sim:=true). Spawning the rover and
+# switching the controllers takes a while, so wait longer before giving up.
+autotune:
+  ros__parameters:
+    wait_timeout: 120.0
+    max_duration: 150.0

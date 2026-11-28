@@ -1,40 +1,105 @@
-# Real rover: SmartElex 30D (PWM/DIR) via CAN to the motor MCU.
-# Feedback is EKF-fused steer angle + wheel angular velocity.
-# Everything tagged [OPEN Qn] is a placeholder: see OPEN_QUESTIONS.md.
+# Real rover, through the elec subdivision's mobility interface (rover_elec_ros2_2027):
+#   our can_adapter  <->  their mobility_can + can_controller  <->  CAN  <->  wheel MCUs
+#   -> PWM/DIR -> SmartElex 30D.  See docs/ELEC_INTERFACE.md.
+# The elec team's own rover_mobility/mobility_node must NOT run at the same time
+# (it would also publish /drive_command).
+# Tags: [ELEC] = taken from the elec code; [OPEN Qn] = still a placeholder (OPEN_QUESTIONS.md).
 wheel_controller:
   ros__parameters:
     auto_arm: false             # arm explicitly: ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"
-    feedback_timeout: 0.2       # [OPEN Q1] depends on the EKF output rate
-    # Gains: start from common.yaml, retune on the rover (wheels off the ground first).
+    # [ELEC] mobility_can republishes encoder data every 50 ms (20 Hz), so feedback can't
+    # be fresher than that. 0.2 s = 4 missed periods.
+    feedback_timeout: 0.2
+    # Steer gains: common.yaml. Drive gains are lower than the sims': the elec chain only
+    # refreshes encoder data every 50 ms and speed is averaged over 0.1 s, about 0.1 s of
+    # delay in the drive loop. With the sim gains (kp 0.3, ki 1.0) the bench test
+    # (fake_wheels:=true) oscillated at ~3.5 Hz; kp 0.05 / ki 0.3 passes the demo 11/11.
+    # Bench plant = the mock motor model, so retune on the rover (wheels off the ground first).
+    drive: {kp: 0.05, ki: 0.3}
+    # [OPEN Q23] Steer deadzone above the 8-bit magnetic encoder's noise floor: with
+    # 0.002 rad the parked steering hunts between counts (bench hold test: 53-471 deg of
+    # back-and-forth). Offline on the bench chain, 0.007 rad (0.4 deg) cut hunting from
+    # 51/60 to 5/60 plants with these gains and to 0/60 with autotuned ones; parked error
+    # ~0.5 deg (acceptance tolerance 3 deg). Revisit once Q19 (quad resolution) is known.
+    steer: {deadzone: 0.007}
 
 can_adapter:
   ros__parameters:
-    update_rate: 100.0
-    heartbeat_rate: 20.0
+    update_rate: 100.0          # [ELEC] the elec mobility_node also runs at dt 0.01
+    backend: elec               # elec | dryrun (no can_interfaces needed; logs commands only)
     effort_timeout: 0.25
-    source_timeout: 0.15        # [OPEN Q1] s, a joint with no EKF sample this long is dropped -> controller stops; set to ~3x the EKF period
-    command_order: [fl, fr, bl, br]
+    source_timeout: 0.15        # s without an /encoder_data_* message -> that wheel is dropped -> controller stops
+
+    # -- commands: /drive_command (can_interfaces/DriveCommand) ------------------------
+    command_topic: /drive_command          # [ELEC] mobility_can subscribes 'drive_command'
+    command_order: [fr, fl, br, bl]        # [ELEC] mobility_can sends index i to node [FR, FL, BR, BL][i]  (see Q17)
+    pwm_max: 127                           # [ELEC] mobility_node scales |duty| to 0..127 (see Q18)
     max_duty: 0.9               # [OPEN Q3] cap on |PWM duty|
     deadband: 0.05              # [OPEN Q3] duty needed to overcome static friction
-    can:
-      backend: dryrun           # socketcan on the rover; dryrun = log only
-      channel: can0
-      drive_id: 0x101           # [OPEN Q2] all CAN ids / layout
-      steer_id: 0x102
-      heartbeat_id: 0x100
-      extended_id: false
-      duty_scale: 32767.0
-      little_endian: true
-    # [OPEN Q1] EKF topics. Placeholder = per-wheel JointState like rover_ekf's
-    # steer_wheel_splitter: /wheel_xx/steer_encoder with names [drive, steer].
+
+    # -- feedback: one topic per wheel, {W} = FL.., {w} = fl.. --------------------------
+    feedback_topic: /encoder_data_{W}      # [ELEC] mobility_can publishes 'encoder_data_FL' ... (see Q17)
+    feedback_type: MobilityData{W}         # [ELEC] can_interfaces/MobilityDataFL ...
+    sensor_check_topic: /sensor_check_{w}  # [ELEC] Int8MultiArray [mag_ok, imu_ok]
+    limit_switch_topic: /ls_{w}            # [ELEC] Int8MultiArray [switch, reserved]
+
+    steer:
+      mag_counts_per_rev: 256.0            # [ELEC] 8-bit magnetic encoder, 0-255 = 0-360 deg (see Q19)
+      quad_counts_per_rev: 256.0           # [OPEN Q19] elec EKF treats quad as the same count space as mag
+      imu_scale: 0.0245437                 # [OPEN Q19] raw -> rad/s; elec EKF treats imu as counts/s (2*pi/256)
+      use_mag: true
+      use_quad: true
+      use_imu: true
+      # [ELEC] EKF tuning from the elec mobility_node (already in rad^2 there)
+      t_motor: 0.15
+      q_diag: [0.001, 0.01]
+      r_diag: [0.05, 0.02, 0.01]
+    drive:
+      ticks_per_rev: 1024.0                # [OPEN Q3] drive encoder counts per WHEEL revolution
+      counter_bits: 16                     # [ELEC] drive_tick_counter_bits
+      velocity_window: 0.1                 # s, speed = counts over this window (~2-3 samples at 20 Hz)
+
+    # Steering zero (raw counts read when the wheel points straight ahead). Calibrate with
+    #   ros2 param set /can_adapter zero_steer all
+    # and copy the logged values here. [OPEN Q4] the elec drive_controller.py had
+    # 16.17 / 93.95 / 355.80 / 260.50 (degrees, wheel order unconfirmed): not used.
+    wheels:
+      fl: {mag_offset: 0.0, quad_offset: 0.0}
+      fr: {mag_offset: 0.0, quad_offset: 0.0}
+      bl: {mag_offset: 0.0, quad_offset: 0.0}
+      br: {mag_offset: 0.0, quad_offset: 0.0}
+
+    # Signs between the elec counts and our convention (steer + = left/CCW, drive + = forward).
+    # [OPEN Q4/Q5] check each on the test stand. cmd_sign: if a motor is wired opposite to its encoder.
     joints:
-      fl_steer: {topic: /wheel_fl/steer_encoder, name: steer, field: position, sign: 1.0, offset: 0.0}
-      fr_steer: {topic: /wheel_fr/steer_encoder, name: steer, field: position, sign: 1.0, offset: 0.0}
-      bl_steer: {topic: /wheel_rl/steer_encoder, name: steer, field: position, sign: 1.0, offset: 0.0}
-      br_steer: {topic: /wheel_rr/steer_encoder, name: steer, field: position, sign: 1.0, offset: 0.0}
-      fl_drive: {topic: /wheel_fl/steer_encoder, name: drive, field: velocity, sign: 1.0}
-      fr_drive: {topic: /wheel_fr/steer_encoder, name: drive, field: velocity, sign: 1.0}
-      bl_drive: {topic: /wheel_rl/steer_encoder, name: drive, field: velocity, sign: 1.0}
-      br_drive: {topic: /wheel_rr/steer_encoder, name: drive, field: velocity, sign: 1.0}
-      # cmd_sign: per joint, if a motor is wired opposite to its encoder (default = sign)
-      # deadband: per joint override of the deadband above
+      fl_steer: {sign: 1.0, offset: 0.0}
+      fr_steer: {sign: 1.0, offset: 0.0}
+      bl_steer: {sign: 1.0, offset: 0.0}
+      br_steer: {sign: 1.0, offset: 0.0}
+      fl_drive: {sign: 1.0}
+      fr_drive: {sign: 1.0}
+      bl_drive: {sign: 1.0}
+      br_drive: {sign: 1.0}
+
+# Bench stand-in for the wheel MCUs + mobility_can (launch arg fake_wheels:=true).
+elec_fake_wheels:
+  ros__parameters:
+    pwm_max: 127
+    mag_counts_per_rev: 256.0
+    quad_counts_per_rev: 256.0
+    imu_scale: 0.0245437
+    ticks_per_rev: 1024.0
+    publish_rate: 20.0          # like mobility_can's publisher thread
+
+# PID autotuner on the rover (autotune:=true, docs/PID_AUTOTUNING.md). Staged bring-up:
+# identify only first (apply false), with smaller moves; set apply: true once the reports
+# look right (H2 on the stand, H3 on flat ground). Drive steps are ramped, not jumps.
+autotune:
+  ros__parameters:
+    apply: false
+    drive:
+      amps: [0.7, 1.4, 2.1]     # rad/s (about 0.1-0.3 m/s)
+      rate: 10.0                # rad/s^2 ramp instead of steps
+      verify_amp: 1.0
+    # steer: the autotune.yaml moves (0.3 / 0.5 rad at 0.5 / 1.5 rad/s, steering in place).
+    # Smaller ones fit poorly against the 8-bit steer encoder (bench: R2 ~0.8).

@@ -68,6 +68,12 @@ class AdapterBase(Node):
         self.u_time = None
         self.pos, self.vel = {}, {}
         self.src_time = {}          # joint -> time of its last source sample (ingest only)
+        # publish_on_new_data: publish /mobility/joint_states only when new source data has
+        # arrived since the last publish (a Unity message, a CAN encoder frame), instead of
+        # re-sending the latest values at the adapter rate. With wheel_controller
+        # sync_to_feedback the PID then runs once per real measurement. Default off.
+        self.publish_on_new_data = bool(C.param(self, "publish_on_new_data", False))
+        self.new_data = False
         self._stale_logged = set()
         self.create_subscription(JointState, C.EFFORT_CMD, self._on_effort, 10)
         self.js_pub = self.create_publisher(JointState, C.JOINT_STATES, 10)
@@ -109,6 +115,7 @@ class AdapterBase(Node):
                 else:
                     self.vel[m.canonical] = m.rate_to_canonical(arr[i])
                 self.src_time[m.canonical] = now
+                self.new_data = True
             # Steer joints: also pass their rate through when the source has one.
             if m.is_steer and m.field == "position" and i < len(msg.velocity) and \
                     math.isfinite(msg.velocity[i]):
@@ -131,6 +138,10 @@ class AdapterBase(Node):
         return ok
 
     def publish_joint_states(self):
+        if self.publish_on_new_data and self.src_time:
+            if not self.new_data:
+                return
+            self.new_data = False
         now = self.get_clock().now()
         names = [j for j in self.geo.joints
                  if (j in self.pos or j in self.vel) and self._fresh(j, now)]

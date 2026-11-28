@@ -23,6 +23,8 @@ setup(
         "mock_adapter = mobility_hw.mock_adapter:main",
         "gazebo_adapter = mobility_hw.gazebo_adapter:main",
         "unity_adapter = mobility_hw.unity_adapter:main",
+        "unity_endpoint = mobility_hw.unity_endpoint:main",
         "can_adapter = mobility_hw.can_adapter:main",
+        "elec_fake_wheels = mobility_hw.elec_fake_wheels:main",
     ]},
 )

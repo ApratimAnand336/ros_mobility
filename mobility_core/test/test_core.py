@@ -146,6 +146,18 @@ def test_pid_angular_wraps():
     assert pid.error == pytest.approx(-0.2)
 
 
+def test_coulomb_friction_stops_instead_of_chattering():
+    p = JointPlant(MotorParams(gear_ratio=100.0), PlantParams(0.05, 2.0, 3.0))
+    p.vel = 0.04                         # slow coast, no drive
+    for _ in range(50):
+        p.step(0.0, 0.001)
+    assert p.vel == 0.0
+    x = p.pos
+    for _ in range(1000):
+        p.step(0.0, 0.001)
+    assert p.pos == x                    # stays put: no creep
+
+
 def test_motor_model():
     m = MotorParams()
     assert motor_torque(m, 1.0, 0.0) == pytest.approx(m.stall_torque)

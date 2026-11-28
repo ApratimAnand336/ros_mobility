@@ -14,11 +14,20 @@ node then still owns the gains and the safety state machine, and publishes:
 
 Gains are parameters `steer.kp`, `drive.kv`, ... (see config/common.yaml and the
 per-domain yaml). Any single joint can override them: `fl_drive.kp: 0.4`.
+
+Gains can be changed while running (`ros2 param set`, or set_parameters_atomically from
+the autotuner): new values are validated (finite, >= 0), then swapped in with bumpless
+transfer (no jump in u). The resolved per-joint gains are always published, latched, on
+/mobility/controller_gains (String, JSON, same layout as controller_config).
 """
+import dataclasses
+import json
+import math
+
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-import json
 
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
@@ -43,15 +52,20 @@ class WheelControllerNode(Node):
         self.sp_timeout = p("setpoint_timeout", 0.3)
         self.armed = bool(p("auto_arm", False))
         self.remote = bool(p("remote", False))
+        # sync_to_feedback: run the 8 loops once per new feedback message (dt = the real time
+        # since the last run) and hold u in between, instead of every update_rate tick on
+        # possibly stale data. Use with the adapter's publish_on_new_data, so a message means
+        # a new measurement (Unity: once per frame; rover: once per mobility_can message).
+        # The timer keeps running the safety state machine. Default off.
+        self.sync = bool(p("sync_to_feedback", False))
+        self.sync_max_dt = float(p("sync_max_dt", 0.25))
+        self.last_ctl_time = None
+        # In sync mode each u answers one feedback message: dt comes from the feedback
+        # stamps (when stamped) and the effort_cmd carries that same stamp, so whoever
+        # sent the feedback can tell which command answers it (Unity lockstep waits on it).
+        self.fb_stamp = None
 
-        steer = self._gains("steer", PIDGains(kp=3.0, ki=1.0, kd=0.1, i_limit=0.3,
-                                              d_filter_tau=0.01, deadzone=0.002))
-        drive = self._gains("drive", PIDGains(kp=0.3, ki=1.0, kv=0.0625, ks=0.03,
-                                              i_limit=0.5, hold_i_limit=0.3))
-        overrides = {}
-        for j in self.geo.joints:
-            if self.get_parameters_by_prefix(j):
-                overrides[j] = self._gains(j, steer if j.endswith("_steer") else drive)
+        steer, drive, overrides = self._resolve_gains()
         self.ctl = WheelController(self.geo.names, steer, drive,
                                    cos_scaling=bool(p("cos_scaling", True)),
                                    per_joint_gains=overrides,
@@ -80,6 +94,10 @@ class WheelControllerNode(Node):
             self.create_timer(1.0, lambda: self.cfg_pub.publish(self.cfg_msg))
             self.get_logger().info("remote mode: the 8 loops run elsewhere (Unity); "
                                    "publishing gains and the enable flag only")
+        self.gains_pub = self.create_publisher(String, C.CONTROLLER_GAINS, C.LATCHED)
+        self.gains_pub.publish(String(data=json.dumps(self.ctl.config())))
+        self.add_on_set_parameters_callback(self._check_params)
+        self.add_post_set_parameters_callback(self._apply_params)
         self.create_timer(1.0 / max(0.1, p("diagnostics_rate", 5.0)), self.publish_diag)
         self.get_logger().info(f"wheel controller up, armed={self.armed}")
 
@@ -88,6 +106,52 @@ class WheelControllerNode(Node):
         if not self.has_parameter(name):
             self.declare_parameter(name, default)
         return self.get_parameter(name).value
+
+    def _resolve_gains(self):
+        """-> (steer, drive, {joint: override}) from the current parameters."""
+        steer = self._gains("steer", PIDGains(kp=3.0, ki=1.0, kd=0.1, i_limit=0.3,
+                                              d_filter_tau=0.01, deadzone=0.002))
+        drive = self._gains("drive", PIDGains(kp=0.3, ki=1.0, kv=0.0625, ks=0.03,
+                                              i_limit=0.5, hold_i_limit=0.3))
+        overrides = {}
+        for j in self.geo.joints:
+            if self.get_parameters_by_prefix(j):
+                overrides[j] = self._gains(j, steer if j.endswith("_steer") else drive)
+        return steer, drive, overrides
+
+    def _is_gain_param(self, name):
+        head, _, field = name.rpartition(".")
+        return field in GAIN_FIELDS and head in (["steer", "drive"] + list(self.geo.joints))
+
+    def _check_params(self, params):
+        for prm in params:
+            if not self._is_gain_param(prm.name):
+                continue
+            v = prm.value
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                if prm.name.endswith(".hold_i_limit") and v is None:
+                    continue
+                return SetParametersResult(successful=False,
+                                           reason=f"{prm.name} must be a number")
+            if not math.isfinite(float(v)) or float(v) < 0.0:
+                return SetParametersResult(successful=False,
+                                           reason=f"{prm.name}={v}: must be finite and >= 0")
+        return SetParametersResult(successful=True)
+
+    def _apply_params(self, params):
+        if not any(self._is_gain_param(prm.name) for prm in params):
+            return
+        steer, drive, overrides = self._resolve_gains()
+        for j in self.geo.joints:
+            base = steer if j.endswith("_steer") else drive
+            self.ctl.set_gains(j, dataclasses.replace(overrides.get(j, base)))
+        cfg = json.dumps(self.ctl.config())
+        self.gains_pub.publish(String(data=cfg))
+        if self.remote:
+            self.cfg_msg = String(data=cfg)
+            self.cfg_pub.publish(self.cfg_msg)
+        self.get_logger().info("gains updated: " + ", ".join(sorted(
+            {p.name for p in params if self._is_gain_param(p.name)})))
 
     def _gains(self, prefix, base: PIDGains):
         vals = dict(vars(base))
@@ -112,6 +176,10 @@ class WheelControllerNode(Node):
         now = self.get_clock().now()
         for j in msg.name:
             self.fb_time[j] = now
+        st = msg.header.stamp
+        self.fb_stamp = st if (st.sec or st.nanosec) else None
+        if self.sync and not self.remote:
+            self.step(from_feedback=True)
 
     def on_estop(self, msg):
         self.estop = msg.data
@@ -128,7 +196,7 @@ class WheelControllerNode(Node):
     def _age(self, t):
         return float("inf") if t is None else (self.get_clock().now() - t).nanoseconds * 1e-9
 
-    def step(self):
+    def step(self, from_feedback=False):
         if self.estop:
             state = "estop"
         elif not self.armed:
@@ -145,6 +213,7 @@ class WheelControllerNode(Node):
             if state == "running":
                 self.get_logger().info(text)
                 self.ctl.reset()       # fresh integrators every time we (re)start
+                self.last_ctl_time = None
             else:
                 self.get_logger().warn(text)
             self.state = state
@@ -153,12 +222,23 @@ class WheelControllerNode(Node):
             self.en_pub.publish(Bool(data=state == "running"))
             return
         if state == "running":
-            u = self.ctl.update(self.setpoints, self.pos, self.vel, self.dt, self.sp_rates)
+            dt = self.dt
+            if self.sync:
+                if not from_feedback:
+                    return             # hold u until the next measurement
+                now = (self.fb_stamp.sec + self.fb_stamp.nanosec * 1e-9) \
+                    if self.fb_stamp is not None else self.get_clock().now().nanoseconds * 1e-9
+                if self.last_ctl_time is not None:
+                    dt = min(self.sync_max_dt, max(1e-3, now - self.last_ctl_time))
+                self.last_ctl_time = now
+            u = self.ctl.update(self.setpoints, self.pos, self.vel, dt, self.sp_rates)
         else:
             u = {j: 0.0 for j in self.geo.joints}
         self.last_u = u
         names = self.geo.joints
-        self.eff_pub.publish(C.make_joint_state(self.get_clock().now().to_msg(), names,
+        stamp = self.fb_stamp if (from_feedback and self.fb_stamp is not None) \
+            else self.get_clock().now().to_msg()
+        self.eff_pub.publish(C.make_joint_state(stamp, names,
                                                 effort=[u.get(j, 0.0) for j in names]))
 
     def publish_diag(self):

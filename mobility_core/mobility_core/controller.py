@@ -80,6 +80,13 @@ class WheelController:
         return {"cos_scaling": bool(self.cos_scaling),
                 "steer_release": float(self.steer_release), "joints": joints}
 
+    def set_gains(self, joint, gains: PIDGains):
+        """Replace one joint's gains while running (bumpless, see PID.set_gains)."""
+        self.pids[joint].set_gains(gains)
+
+    def gains(self, joint) -> PIDGains:
+        return self.pids[joint].g
+
     def status(self):
         """{joint: (error, output, saturated)} for diagnostics."""
         return {j: (p.error, p.output, p.saturated) for j, p in self.pids.items()}

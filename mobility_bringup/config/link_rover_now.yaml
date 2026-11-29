@@ -1,0 +1,18 @@
+# Link preset for Unity lockstep: the rover link as it is TODAY (2026-11-28), see
+# ELEC_INTERFACE.md: mobility_can re-publishes the latest 55 Hz values every 50 ms
+# (20 Hz, no stamps), so a sample reaches us 0-50 ms old; 8-bit magnetic steer angle.
+# Modelled as 20 Hz samples with 0-18 ms extra age (one 55 Hz period) plus the hops.
+unity_adapter:
+  ros__parameters:
+    link:
+      fb_rate: 20.0
+      fb_delay: 0.004
+      fb_jitter: 0.022
+      fb_drop: 0.0
+      cmd_delay: 0.004
+      cmd_jitter: 0.004
+      cmd_drop: 0.0
+      steer_quant: 0.02454      # rad, 8-bit magnetic encoder (2*pi/256)
+      drive_vel_mode: diff
+      vel_noise: 0.0
+      seed: 1

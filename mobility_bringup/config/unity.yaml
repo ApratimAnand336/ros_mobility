@@ -25,6 +25,23 @@ unity_adapter:
     output_mode: normalized          # u in [-1, 1]; MobilityBridge applies the motor model in
                                      # Unity at 200 Hz (torque = N*m from this node, not used)
     command_order: [fl, fr, bl, br]
+    # lockstep:=true (unity_control:=effort): Unity steps physics only when this node
+    # answers; ROS time = Unity physics time. Link presets: config/link_<name>.yaml.
+    max_step: 0.01              # s of physics per exchange at most (/clock granularity)
+    physics_dt: 0.005           # Unity physics step (RoverSolverSettings), for event matching
+    reply_timeout: 0.2          # wall s to wait for wheel_controller's answer per sample
+    link:                       # zero link (every value 0); link:=rover etc. override
+      fb_rate: 100.0            # Hz, = the controller's update_rate
+      fb_delay: 0.0
+      fb_jitter: 0.0
+      fb_drop: 0.0
+      cmd_delay: 0.0
+      cmd_jitter: 0.0
+      cmd_drop: 0.0
+      steer_quant: 0.0
+      drive_vel_mode: instant
+      vel_noise: 0.0
+      seed: 1
     # Only used if output_mode: torque. In normalized mode the motor constants live in
     # MobilityBridge (inspector) and must match these.
     drive_motor: {v_bus: 24.0, gear_ratio: 50.0, kt: 0.03, ke: 0.03, resistance: 0.5, max_torque: 300.0}

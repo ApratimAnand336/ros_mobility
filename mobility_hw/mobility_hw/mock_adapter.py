@@ -8,6 +8,8 @@ encoder_counts (quantise drive velocity like a real encoder; 0 = off).
 """
 import random
 
+from mobility_msgs.msg import WheelFeedback
+
 from mobility_core import JointPlant, PlantParams
 
 from mobility_ros import common as C
@@ -25,6 +27,8 @@ def plant_params(node, prefix, defaults: PlantParams):
 
 
 class MockAdapter(AdapterBase):
+    FEEDBACK_SOURCE = WheelFeedback.SOURCE_MOCK
+
     def __init__(self):
         super().__init__("mock_adapter", default_rate=200.0)
         sm = motor_params(self, "steer_motor", STEER_DEFAULT)
@@ -44,6 +48,7 @@ class MockAdapter(AdapterBase):
 
     def step(self):
         u = self.current_effort()
+        self.applied = dict(u)
         h = self.dt / self.substeps
         for j, p in self.plants.items():
             for _ in range(self.substeps):
@@ -60,6 +65,8 @@ class MockAdapter(AdapterBase):
                     q = 2 * 3.141592653589793 / self.counts / self.dt
                     v = round(v / q) * q
                 self.vel[j] = v
+                self.drive_pos[j] = p.pos
+        self.mark_new(self.plants)          # every tick is a new (simulated) measurement
         self.publish_joint_states()
 
 

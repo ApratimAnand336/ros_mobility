@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Reflection;
 using RosMessageTypes.Geometry;
 using RosMessageTypes.Sensor;
 using RosMessageTypes.Std;
@@ -25,6 +27,12 @@ using UnityEngine;
 ///          at Unity's 200 Hz even though ROS commands arrive less often.
 ///        Twist mode: /cmd_vel (TwistStamped) and /mobility/steer_mode go straight into
 ///          RoverDriveController.SetCommand, i.e. Unity's own tuned servos drive.
+///        Lockstep (effort mode, ros_mobility lockstep:=true, 2026-11-28): /unity/step_cmd
+///          [t_state, duration, u x8] answers the state Unity published at t_state. Physics
+///          runs ONLY then (Physics.simulationMode = Script): `duration` of physics steps
+///          with that u, then the next state, then wait. The frame rate and the ROS-TCP
+///          delivery timing drop out of the loop entirely; ROS runs on this physics clock
+///          (/clock) and adds a configurable rover-like link itself (link emulator).
 ///
 /// Take-over rules: ROS drives only while all of these hold, otherwise the keyboard
 /// controls work exactly as before:
@@ -48,7 +56,7 @@ public class MobilityBridge : MonoBehaviour
     /// Twist: only /cmd_vel, Unity's own servos drive.
     /// </summary>
     public enum RosControl { Auto, Twist }
-    enum Active { None, Setpoint, Effort, Twist }
+    enum Active { None, Setpoint, Effort, Twist, Lockstep }
 
     [Header("When ROS may drive")]
     public bool enableRosControl = true;
@@ -70,6 +78,7 @@ public class MobilityBridge : MonoBehaviour
     public string enableTopic = "/mobility/controller_enable";
     public string estopTopic = "/mobility/estop";
     public string controllerStateTopic = "/unity/controller_state";
+    public string stepTopic = "/unity/step_cmd";
     [Tooltip("Setpoint mode: advance the steering setpoint along its rate between ROS " +
              "messages (they arrive once per rendered frame), at most this long, s.")]
     public float maxSetpointExtrapolation = 0.15f;
@@ -81,6 +90,16 @@ public class MobilityBridge : MonoBehaviour
              "so equal reported speeds mean equal ground speeds. The imported hulls differ ~1% " +
              "front to rear, which otherwise yaws the rover when crabbing.")]
     public bool compensateWheelRadii = true;
+
+    [Header("Lockstep (effort mode with ros_mobility lockstep:=true)")]
+    [Tooltip("Real seconds per rendered frame spent stepping physics and waiting for ROS. " +
+             "Higher = faster simulation, slower editor.")]
+    public float lockstepFrameBudget = 0.05f;
+    [Tooltip("Re-send the current state if ROS has not answered within this many real seconds.")]
+    public float lockstepResend = 0.25f;
+    [Tooltip("ROS-TCP reader poll interval, ms (the connector's default is 10). Applied only " +
+             "before the connection starts. 0 = leave the connector's setting.")]
+    public int readerPollMs = 0;
 
     [Header("Motor model (setpoint and effort modes); same numbers as ros_mobility unity.yaml")]
     public float busVoltage = 24f;          // V
@@ -140,6 +159,26 @@ public class MobilityBridge : MonoBehaviour
         { "fl_steer", "fr_steer", "bl_steer", "br_steer", "fl_drive", "fr_drive", "bl_drive", "br_drive" };
     readonly double[] jsPos = new double[8], jsVel = new double[8], jsEff = new double[0];
 
+    // Lockstep state.
+    double simTime;                       // physics clock while in lockstep, s
+    double clockOffset;                   // stamps outside lockstep: fixedTime + offset (monotonic)
+    float stepTime = -1e9f;               // realtimeSinceStartup of the last step command
+    double stepT, stepDur;                // the last step command: answers state stepT
+    readonly float[] stepU = new float[8];
+    bool stepPending;                     // a step command for the current state is waiting
+    float lastStatePub;
+    SimulationMode prevSimMode = SimulationMode.FixedUpdate;
+    bool wantScript, isScript;
+    readonly List<(MonoBehaviour mb, MethodInfo m)> stepHooks = new List<(MonoBehaviour, MethodInfo)>();
+    static readonly MethodInfo rosUpdate =
+        typeof(ROSConnection).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic);
+    int lockSteps, lockExchanges, stepMsgs;
+    double lastStepT; float nextDiag;
+    public static bool lockstepDiag = false;   // 2 s timing line while debugging lockstep
+    static readonly System.Diagnostics.Stopwatch wall = System.Diagnostics.Stopwatch.StartNew();
+    static double Wall => wall.Elapsed.TotalSeconds;   // live real time (also mid-frame)
+    double lockSim0; float lockWall0;
+
     // -------------------------------------------------------------------- setup
 
     /// <summary>
@@ -154,6 +193,15 @@ public class MobilityBridge : MonoBehaviour
         if (!autoAttach) return;
         foreach (var r in FindObjectsByType<RoverDriveController>(FindObjectsSortMode.None))
             if (r.GetComponent<MobilityBridge>() == null) r.gameObject.AddComponent<MobilityBridge>();
+    }
+
+    void Awake()
+    {
+        // The connector's reader thread polls the socket every SleepTimeSeconds (10 ms by
+        // default) when no data is waiting: up to 10 ms extra per received message, on top
+        // of the once-per-frame dispatch. Set it before the connection thread starts.
+        ros = ROSConnection.GetOrCreateInstance();
+        if (readerPollMs > 0 && !ros.HasConnectionThread) ros.SleepTimeSeconds = readerPollMs / 1000f;
     }
 
     void Start()
@@ -176,6 +224,7 @@ public class MobilityBridge : MonoBehaviour
             ros.Subscribe<BoolMsg>(enableTopic, m => { rosEnabled = m.data; enableTime = Time.realtimeSinceStartup; });
             ros.Subscribe<BoolMsg>(estopTopic, m => estop = m.data);
             ros.Subscribe<Float64MultiArrayMsg>(effortTopic, OnEffort);
+            ros.Subscribe<Float64MultiArrayMsg>(stepTopic, OnStep);
         }
         else
         {
@@ -198,6 +247,27 @@ public class MobilityBridge : MonoBehaviour
         effortTime = Time.realtimeSinceStartup;
         if (active != Active.Setpoint) { cmdTime = effortTime; statCmds++; }
         NoteFirstCommand();
+    }
+
+    void OnStep(Float64MultiArrayMsg m)
+    {
+        if (m.data == null || m.data.Length < 10) return;
+        stepTime = Time.realtimeSinceStartup;
+        cmdTime = stepTime;
+        statCmds++;
+        if (stepMsgs++ == 0) Debug.Log($"[MobilityBridge] first lockstep answer from ROS (t {m.data[0]:F3})");
+        lastStepT = m.data[0];
+        NoteFirstCommand();
+        if (active != Active.Lockstep) return;            // FixedUpdate engages lockstep
+        if (System.Math.Abs(m.data[0] - simTime) > 1e-6) return;   // answers an older state
+        stepT = m.data[0];
+        stepDur = double.IsFinite(m.data[1]) ? m.data[1] : 0.0;
+        for (int i = 0; i < 8; i++)
+        {
+            float v = (float)m.data[2 + i];
+            stepU[i] = float.IsFinite(v) ? Mathf.Clamp(v, -1f, 1f) : 0f;
+        }
+        stepPending = true;
     }
 
     void OnSetpoints(JointStateMsg m)
@@ -254,9 +324,16 @@ public class MobilityBridge : MonoBehaviour
         if (now - statT0 >= 3f)
         {
             float span = now - statT0;
+            string lk = "";
+            if (active == Active.Lockstep)
+            {
+                lk = $", LOCKSTEP {(simTime - lockSim0) / span:F2}x real time, {lockExchanges / span:F0} exchanges/s, " +
+                     $"{lockSteps / span:F0} physics steps/s";
+                lockSim0 = simTime; lockSteps = lockExchanges = 0;
+            }
             Debug.Log($"[MobilityBridge] loop: {statFrames / span:F0} fps (worst frame {statMaxFrame * 1000f:F0} ms), " +
                       $"{statCmds / span:F0} commands/s, worst command age {statMaxAge * 1000f:F0} ms, " +
-                      $"physics {1f / Time.fixedDeltaTime:F0} Hz");
+                      $"physics {1f / Time.fixedDeltaTime:F0} Hz{lk}");
             statT0 = now; statCmds = statFrames = 0; statMaxAge = statMaxFrame = 0f;
         }
     }
@@ -314,6 +391,27 @@ public class MobilityBridge : MonoBehaviour
             keyboardOnly = !keyboardOnly;
             Debug.Log($"[MobilityBridge] keyboard only {(keyboardOnly ? "ON: ROS cannot drive" : "OFF")}");
         }
+        if (wantScript != isScript)
+        {
+            if (wantScript)
+            {
+                prevSimMode = Physics.simulationMode;
+                Physics.simulationMode = SimulationMode.Script;
+                simTime = Time.fixedTimeAsDouble + clockOffset;
+                lockSim0 = simTime; lockSteps = lockExchanges = 0;
+                stepPending = false;
+                PublishJointStates();          // the first state ROS answers
+                lastStatePub = (float)Wall;
+            }
+            else Physics.simulationMode = prevSimMode == SimulationMode.Script ? SimulationMode.FixedUpdate : prevSimMode;
+            isScript = wantScript;
+        }
+        if (engaged && active == Active.Lockstep && isScript)
+        {
+            double w0 = Wall;
+            LockstepPump();
+            if (Wall - w0 > 0.5) Debug.LogWarning($"[MobilityBridge] lockstep pump took {(Wall - w0):F2} s in one frame");
+        }
     }
 
     void FixedUpdate()
@@ -324,10 +422,17 @@ public class MobilityBridge : MonoBehaviour
         LoopStats();
 
         float now = Time.realtimeSinceStartup;
+        if (lockstepDiag && stepMsgs > 0 && now > nextDiag)
+        {
+            nextDiag = now + 2f;
+            Debug.Log($"[MobilityBridge] diag: real {now:F2} wall {Wall:F2} fixed {Time.fixedTimeAsDouble:F3} " +
+                      $"sim {simTime:F3} answers {stepMsgs} last t {lastStepT:F3} active {active} pending {stepPending}");
+        }
         Active want = Active.None;
         if (enableRosControl && !keyboardOnly)
         {
             if (rosControl == RosControl.Twist) { if (now - cmdTime < streamTimeout) want = Active.Twist; }
+            else if (now - stepTime < streamTimeout) want = Active.Lockstep;
             else if (ctl != null && now - setpointTime < streamTimeout) want = Active.Setpoint;
             else if (now - effortTime < streamTimeout) want = Active.Effort;
         }
@@ -335,7 +440,14 @@ public class MobilityBridge : MonoBehaviour
             Release(keyboardOnly ? "keyboard only" : !enableRosControl ? "ROS control disabled"
                     : want == Active.None ? "command stream stopped" : $"switching to {want}");
         if (!engaged && want != Active.None && rc.useKeyboard && rc.enabled) Engage(want);
+        else if (!engaged && want != Active.None && now > nextHint)
+        {
+            nextHint = now + 10f;
+            Debug.Log($"[MobilityBridge] ROS wants {want} but cannot take over: " +
+                      $"useKeyboard {rc.useKeyboard}, controller enabled {rc.enabled}");
+        }
 
+        if (engaged && active == Active.Lockstep) return;   // physics runs in LockstepPump
         if (engaged)
         {
             if (active == Active.Setpoint) RunController(dt);
@@ -375,12 +487,14 @@ public class MobilityBridge : MonoBehaviour
         engaged = true;
         wasRunning = false;
         if (ctl != null) ctl.Reset();
-        status = $"ROS driving ({mode}{(mode == Active.Setpoint ? ": our 8 PIDs run in Unity at physics rate" : "")})";
+        if (mode == Active.Lockstep) BeginLockstep();
+        status = $"ROS driving ({mode}{(mode == Active.Setpoint ? ": our 8 PIDs run in Unity at physics rate" : mode == Active.Lockstep ? ": physics steps on ROS's answer" : "")})";
         Debug.Log($"[MobilityBridge] {status}. {keyboardOnlyKey} = back to keyboard.");
     }
 
     void Release(string why)
     {
+        if (active == Active.Lockstep) EndLockstep();
         if (active != Active.Twist)
         {
             for (int i = 0; i < 4; i++)
@@ -408,6 +522,81 @@ public class MobilityBridge : MonoBehaviour
     void OnDisable()
     {
         if (engaged) Release("bridge disabled");
+    }
+
+    // -------------------------------------------------------------------- lockstep
+
+    void BeginLockstep()
+    {
+        for (int i = 0; i < 8; i++) u[i] = 0f;
+        // Scripts on the rover that act every physics step (RockerDifferentialCoupler) must
+        // run before every Physics.Simulate, as Unity does before each automatic step.
+        stepHooks.Clear();
+        foreach (var mb in rc.transform.root.GetComponentsInChildren<MonoBehaviour>())
+        {
+            if (mb == this || mb == rc || mb == null) continue;
+            var m = mb.GetType().GetMethod("FixedUpdate",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (m != null && m.GetParameters().Length == 0) stepHooks.Add((mb, m));
+        }
+        wantScript = true;      // switched in Update, never in the middle of FixedUpdate
+        simTime = double.NaN;   // set at the switch (physics may still step until then)
+        stepPending = false;
+        var hooks = new List<string>();
+        foreach (var h in stepHooks) hooks.Add(h.mb.GetType().Name);
+        Debug.Log($"[MobilityBridge] LOCKSTEP: physics steps only when ROS answers " +
+                  $"(dt {Time.fixedDeltaTime * 1000f:F1} ms; per-step hooks: {string.Join(", ", hooks)})" +
+                  (rosUpdate == null ? "; cannot pump ROS-TCP mid-frame, 1 exchange per frame" : ""));
+    }
+
+    void EndLockstep()
+    {
+        wantScript = false;
+        if (!double.IsNaN(simTime)) clockOffset = simTime - Time.fixedTimeAsDouble;   // stamps stay monotonic
+        stepPending = false;
+    }
+
+    /// <summary>
+    /// Runs inside Update: answer -> physics -> publish -> wait for the next answer, as many
+    /// times as fit in lockstepFrameBudget (ROS-TCP's incoming queue is pumped directly, so
+    /// one frame can hold many exchanges).
+    /// </summary>
+    void LockstepPump()
+    {
+        double t0 = Wall;
+        while (engaged && active == Active.Lockstep)
+        {
+            if (stepPending)
+            {
+                stepPending = false;
+                for (int i = 0; i < 8; i++) u[i] = stepU[i];
+                float dt = Time.fixedDeltaTime;
+                int n = Mathf.Max(1, (int)System.Math.Round(stepDur / dt));
+                for (int k = 0; k < n; k++)
+                {
+                    ApplyMotors();
+                    foreach (var h in stepHooks)
+                        if (h.mb != null && h.mb.isActiveAndEnabled) h.m.Invoke(h.mb, null);
+                    Physics.Simulate(dt);
+                    simTime += dt;
+                }
+                lockSteps += n;
+                lockExchanges++;
+                PublishJointStates();
+                lastStatePub = (float)Wall;
+                stepTime = Time.realtimeSinceStartup;
+            }
+            float now = (float)Wall;
+            if (now - t0 > lockstepFrameBudget) break;
+            if (now - lastStatePub > lockstepResend)
+            {
+                PublishJointStates();      // ROS missed it (startup): same state, same stamp
+                lastStatePub = now;
+            }
+            if (rosUpdate == null) break;
+            rosUpdate.Invoke(ros, null);   // dispatch whatever ROS-TCP has received
+            if (!stepPending) System.Threading.Thread.Sleep(1);
+        }
     }
 
     // -------------------------------------------------------------------- effort mode
@@ -508,9 +697,30 @@ public class MobilityBridge : MonoBehaviour
 
     // -------------------------------------------------------------------- feedback
 
+    /// <summary>
+    /// Header stamped with the physics time of this step (Time.fixedTimeAsDouble, seconds
+    /// since Unity started). ROS-TCP delivers messages once per rendered frame, in bursts of
+    /// several physics steps; the stamp lets ROS (the autotuner) rebuild the true timeline.
+    /// It is NOT on the ROS clock: consumers that need ROS time estimate the offset.
+    /// </summary>
+    HeaderMsg PhysicsStamp()
+    {
+        double t = active == Active.Lockstep ? simTime : Time.fixedTimeAsDouble + clockOffset;
+        return new HeaderMsg
+        {
+            frame_id = "unity_physics",
+            stamp = new RosMessageTypes.BuiltinInterfaces.TimeMsg
+            {
+                sec = (int)t,
+                nanosec = (uint)((t - System.Math.Floor(t)) * 1e9)
+            }
+        };
+    }
+
     void PublishJointStates()
     {
         if (ros == null || !ros.HasConnectionThread || ros.HasConnectionError) return;
+        var header = PhysicsStamp();   // same stamp on both messages: same physics step
         for (int i = 0; i < 4; i++)
         {
             var s = rc.SteerJoint(i);
@@ -523,7 +733,7 @@ public class MobilityBridge : MonoBehaviour
         }
         ros.Publish(jointStateTopic, new JointStateMsg
         {
-            header = new HeaderMsg(),
+            header = header,
             name = names,
             position = (double[])jsPos.Clone(),
             velocity = (double[])jsVel.Clone(),
@@ -541,7 +751,21 @@ public class MobilityBridge : MonoBehaviour
             }
             ros.Publish(controllerStateTopic, new JointStateMsg
             {
-                header = new HeaderMsg(), name = names, position = sp,
+                header = header, name = names, position = sp,
+                velocity = new double[0], effort = eff,
+            });
+        }
+        else if (active == Active.Effort || active == Active.Lockstep)
+        {
+            // Effort mode: echo the duty actually applied in this physics step (the latest u
+            // received over ROS-TCP), with the same physics stamp as the joint states. The
+            // autotuner pairs it with the joint states on Unity's own clock, and compares it
+            // with what ROS sent to measure the link (2026-11-27). No setpoints here.
+            var eff = new double[8];
+            for (int i = 0; i < 8; i++) eff[i] = u[i];
+            ros.Publish(controllerStateTopic, new JointStateMsg
+            {
+                header = header, name = names, position = new double[0],
                 velocity = new double[0], effort = eff,
             });
         }

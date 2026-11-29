@@ -1,4 +1,26 @@
-# Handoff: Unity control (updated 2026-11-25)
+# Handoff (updated 2026-11-29)
+
+## Branches
+- `main`: the common stack. 2026-11-29 it got from `pid_auto`: `mobility_msgs/WheelFeedback`,
+  the elec interface (`can_adapter` + `elec_fake_wheels`, startup guard), Unity lockstep +
+  link emulator, the motor-model friction fix. Results: docs/WHEEL_FEEDBACK.md §9.5.
+- `pid_auto`: everything above plus the PID autotuner and the PID extensions (2-DOF,
+  friction feedforward, Smith predictor) and runtime gain changes. Autotune work stays there.
+- `~/ROS_unity` is shared: see docs/UNITY_BRIDGE.md "Branches and the Unity project".
+
+## Real rover: now wired to the elec subdivision's code
+- Source: `~/rover_elec_ros2_2027-main.zip`, unpacked at `~/rover_elec_ref/`.
+  `can_interfaces` is built in `~/rover_elec_ref/ws`, so source it for `domain:=real`.
+- `can_adapter` now publishes `/drive_command` (DriveCommand) and reads
+  `/encoder_data_*` (MobilityData*), `/sensor_check_*` and `/ls_*`. The elec
+  `mobility_can` + `can_controller` own the bus. Our stack replaces their `mobility_node`.
+- Their steering EKF is ported as `mobility_core/estimators.py` (in rad).
+- Bench test with `fake_wheels:=true`: demo PASS 11/11, after lowering the drive gains for
+  the 20 Hz feedback.
+- Waiting on answers: Q3, Q4, Q6, Q7, Q17–Q21 in OPEN_QUESTIONS.md.
+- Details: `mobility_bringup/docs/ELEC_INTERFACE.md`.
+
+# Unity control
 
 ## Status: editor jitter fixed in headless tests (not yet confirmed in the real editor)
 **Cause.** The bridge's own loop stats in `mars_1` showed **10 fps, worst command age

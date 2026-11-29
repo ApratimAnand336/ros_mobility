@@ -1,0 +1,19 @@
+# Link preset for Unity lockstep (launch: unity_control:=effort lockstep:=true link:=rover):
+# the rover as it SHOULD be once mobility_can publishes on receive (OPEN Q20/Q24).
+# Provisional numbers (2026-11-28) until the bench measures them:
+#   MCU samples at 55 Hz (elec answer 1), CAN 500 kbit/s, ~8 frames per command,
+#   Python hops mobility_can <-> can_controller <-> us: a few ms each way.
+unity_adapter:
+  ros__parameters:
+    link:
+      fb_rate: 55.0             # Hz, MCU sample rate
+      fb_delay: 0.004           # s, CAN + mobility_can + adapter
+      fb_jitter: 0.004          # s, uniform extra
+      fb_drop: 0.0
+      cmd_delay: 0.004          # s, adapter + mobility_can + can_controller + 8 CAN frames
+      cmd_jitter: 0.004
+      cmd_drop: 0.0
+      steer_quant: 0.001534     # rad, 12-bit magnetic encoder (2*pi/4096)
+      drive_vel_mode: diff      # speed from the drive counter difference per sample
+      vel_noise: 0.0
+      seed: 1

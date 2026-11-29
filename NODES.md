@@ -68,14 +68,15 @@ Gazebo and the team's nodes, plus 4 of ours: `gazebo_adapter`, `swerve_kinematic
      ▼
  wheel_controller   100 Hz (gazebo: 200) ──► /mobility/effort_cmd  (u ∈ [-1, 1] × 8)
      ▲                                  └─► /mobility/diagnostics (5 Hz)
-     │ /mobility/joint_states (θ, θ̇, ω; canonical)
+     │ /mobility/wheel_feedback (WheelFeedback: θ, θ̇, ω + flags/extras; canonical)
  ADAPTER  ◄──────────────────────────────── /mobility/effort_cmd
-     │  in:  simulator / EKF feedback → renamed, sign- and scale-corrected → /mobility/joint_states
+     │  in:  simulator / EKF feedback → renamed, sign- and scale-corrected → /mobility/wheel_feedback
+     │       (+ the same values as a JointState on /mobility/joint_states)
      │  out: u → torque (sim) or PWM duty (real)
      ▼
  mock plant │ Gazebo effort controllers │ Unity bridge │ CAN → MCU → SmartElex 30D
                                                    │
- wheel_odometry ◄── /mobility/joint_states ──► /mobility/wheel_odom
+ wheel_odometry ◄── /mobility/wheel_feedback ──► /mobility/wheel_odom
 ```
 
 **One loop, start to finish:**
@@ -95,7 +96,7 @@ Gazebo and the team's nodes, plus 4 of ours: `gazebo_adapter`, `swerve_kinematic
 | 0 s | All nodes start together. Every one of them declares its parameters from the YAML chain. |
 | ~0 s | **swerve_kinematics** publishes setpoints right away. With no `/cmd_vel` it holds zero speed. Its steer setpoints start at 0 until the first `/mobility/joint_states` arrives. They are then *seeded* from the measured angles once, so the wheels don't snap. |
 | ~0 s | **wheel_controller** sits in `feedback_stale` (or `disarmed` on real) and publishes u = 0 at its rate. |
-| ~0 s | **Adapter**: it publishes `/mobility/joint_states` as soon as its source sends data. Mock: immediately, since it is its own source. Gazebo: once `/joint_states` flows. Unity: once the bridge publishes. Real: once the EKF topics arrive. |
+| ~0 s | **Adapter**: it publishes `/mobility/joint_states` as soon as its source sends data. Mock: immediately, since it is its own source. Gazebo: once `/joint_states` flows. Unity: once the bridge publishes. Real: once the elec `/encoder_data_*` topics arrive. |
 | gazebo, ~5–15 s | **gazebo_adapter** retries `/controller_manager/switch_controller` every 1 s until the call succeeds. The call is STRICT: it activates `steer_pid_controller` and `wheel_pid_controller` and deactivates the team's `steer_controller` and `wheel_controller`. Until then it sends zero torque. |
 | next tick | **wheel_controller** sees fresh feedback and setpoints and moves to `running`, resetting all integrators. Sim domains are `auto_arm: true`. Real needs `ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"`. |
 | after | **teleop** publishes the initial mode (latched) and starts sending `/cmd_vel`. **scripted_drive** first waits `start_delay` (15 s in Gazebo). |
@@ -118,7 +119,10 @@ All four subclass `AdapterBase` (`mobility_hw/base.py`). The base class handles:
 - **Ingest** (`start_joint_state_ingest`). It subscribes to every distinct source topic.
   For each sample it computes `value = sign·scale·raw + offset` and stores the latest one.
   Steer joints also pass their rate through when the source has one.
-- **`publish_joint_states()`** sends the latest values on `/mobility/joint_states`.
+- **`publish_joint_states()`** sends the latest values on `/mobility/wheel_feedback`
+  (`mobility_msgs/WheelFeedback`, with per-module flags, seq, sample_time and extras) and,
+  in the same call with the same stamp, on `/mobility/joint_states` (JointState mirror).
+  See [WHEEL_FEEDBACK.md](mobility_bringup/docs/WHEEL_FEEDBACK.md).
   A joint whose source has sent nothing for `source_timeout` (0.15 s) is left out, so
   a dead EKF or simulator stream can't be re-sent forever as a frozen value. The
   controller then sees that joint go stale and stops. Mock joints have no external
@@ -132,7 +136,7 @@ All four subclass `AdapterBase` (`mobility_hw/base.py`). The base class handles:
 | **mock_adapter** | `domain:=mock` | `/mobility/effort_cmd` | `/mobility/joint_states` | 200 Hz | For each of the 8 joints, computes torque τ = motor_model(u, ω), then integrates its `JointPlant` (inertia, viscous and Coulomb friction, steering end-stops) in substeps. Optionally adds noise and encoder quantisation. Then publishes. | Watchdog sets u = 0 and the plant coasts to a stop. |
 | **gazebo_adapter** | `domain:=gazebo` | `/joint_states` (Gazebo, sensor QoS), `/mobility/effort_cmd` | `/mobility/joint_states`, `/steer_pid_controller/commands`, `/wheel_pid_controller/commands` (Float64MultiArray, N·m), plus a `switch_controller` service call | 200 Hz + 1 Hz switch retry | Feedback in: `FLE_joint` → `fl_steer` (sign −1) and so on; `BRD` sign −1. Effort out: u → DC motor model → N·m × cmd_sign → the two effort controllers. Sends 0 until the switch succeeds. | Shutdown: publishes zero torque. |
 | **unity_adapter** | `domain:=unity` | `/unity/joint_states`, `/mobility/effort_cmd` | `/mobility/joint_states`; in `unity_control:=effort` only, also `/unity/effort_cmd` (Float64MultiArray `[steer×4, drive×4]`) | 100 Hz | The bridge already publishes canonical names and signs, so the joint map is all +1. **setpoint (default):** feedback only; the loops run in Unity. **effort:** sends raw u, and the bridge applies the motor model. | Warns every 5 s while Unity is silent. The bridge hands back to Unity's keyboard 0.5 s after its stream stops (`docs/UNITY_BRIDGE.md`). |
-| **can_adapter** | `domain:=real` | EKF topics (`/wheel_{fl,fr,rl,rr}/steer_encoder`, placeholders), `/mobility/effort_cmd`, `/mobility/estop` | `/mobility/joint_states`, CAN frames | 100 Hz frames + 20 Hz heartbeat | u → `shape_duty` (sign, per-joint deadband lift, `max_duty` 0.9) → int16 → drive frame (0x101) and steer frame (0x102). The heartbeat (0x100) carries a counter plus `active` and `estop` flags. Backend: `dryrun` (logs, the default), `socketcan` or `virtual`. | E-stop → zero frames. Shutdown → 3 zero frames. The MCU must also run its own watchdog (`docs/CAN_PROTOCOL.md`). |
+| **can_adapter** | `domain:=real` | `/encoder_data_{FL,FR,BL,BR}` (`can_interfaces/MobilityData*`, from the elec `mobility_can`, 20 Hz), `/sensor_check_*`, `/ls_*`, `/mobility/effort_cmd`, `/mobility/estop` | `/mobility/joint_states`, `/drive_command` (`can_interfaces/DriveCommand`) | 100 Hz | Feedback: mag + quad + imu counts → `SteerEstimator` (the elec steering EKF, in rad) → θ, θ̇; drive counter → speed over 0.1 s. A sensor flagged down in `sensor_check` is left out of the EKF. Commands: u → `shape_duty` (sign, deadband lift, `max_duty` 0.9) → direction + pwm 0..127, order [FR, FL, BR, BL]. The elec `mobility_can` + `can_controller` turn it into CAN frames. Backend `elec` or `dryrun` (logs only). `fake_wheels:=true` adds `elec_fake_wheels` for bench tests. | E-stop, disarm, controller silence → zero commands. Shutdown → 3 zero commands. Command watchdog on the elec side: missing (`docs/ELEC_INTERFACE.md`). |
 
 ### 4.2 `swerve_kinematics` (mobility_ros/swerve_kinematics_node.py)
 - **Starts from:** the launch file, always.
@@ -256,7 +260,7 @@ On Ctrl-C (or when the demo ends):
    - teleop: zero `/cmd_vel`;
    - wheel_controller: zero effort;
    - gazebo and unity adapters: zero torque / zero u;
-   - can_adapter: 3 zero frames.
+   - can_adapter: 3 zero `/drive_command` messages.
 3. The team's Gazebo server sometimes survives SIGINT. Kill it with `pkill -f "^gz sim "`.
 
 ---
@@ -270,19 +274,21 @@ On Ctrl-C (or when the demo ends):
 | `/mobility/estop` | Bool, latched | teleop (or anything) → swerve_kinematics, wheel_controller, can_adapter |
 | `/mobility/steer_aim` | Float64 | swerve_kinematics → teleop |
 | `/mobility/wheel_setpoints` | JointState | swerve_kinematics → wheel_controller, scripted_drive |
-| `/mobility/joint_states` | JointState | adapter → wheel_controller, swerve_kinematics (seed), wheel_odometry, scripted_drive |
+| `/mobility/wheel_feedback` | mobility_msgs/WheelFeedback | adapter → wheel_controller, swerve_kinematics (seed), wheel_odometry (param `feedback_msg: joint_states` switches them to the mirror) |
+| `/mobility/joint_states` | JointState (mirror of wheel_feedback) | adapter → scripted_drive, RViz / tools |
 | `/mobility/effort_cmd` | JointState (effort) | wheel_controller → adapter |
 | `/mobility/wheel_odom` | Odometry | wheel_odometry → Nav2 / EKF / scripted_drive |
 | `/mobility/diagnostics` | DiagnosticArray | wheel_controller → rqt / you |
 | `/mobility/arm` | SetBool service | you → wheel_controller |
 | gazebo: `/joint_states`, `/steer_pid_controller/commands`, `/wheel_pid_controller/commands` | | Gazebo ↔ gazebo_adapter |
 | unity: `/unity/joint_states`, `/unity/effort_cmd` | | MobilityBridge (Unity) ↔ unity_adapter |
-| real: EKF topics (placeholders), CAN 0x100 / 0x101 / 0x102 | | EKF → can_adapter → MCU |
+| real: `/drive_command`, `/encoder_data_*`, `/sensor_check_*`, `/ls_*` | can_interfaces | can_adapter ↔ elec mobility_can ↔ can_controller ↔ CAN ↔ wheel MCUs |
 
 **Useful checks while the stack runs:**
 ```zsh
 ros2 node list                                   # check which nodes are up
-ros2 topic hz /mobility/joint_states             # adapter alive
+ros2 topic hz /mobility/wheel_feedback           # adapter alive
+python3 tools/check_wheel_feedback.py 10         # flags, seq, sample age; mirror == feedback
 ros2 topic echo /mobility/diagnostics --once     # controller state and per-joint error
 rqt_graph                                        # see the graph above, live
 ```

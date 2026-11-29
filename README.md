@@ -20,12 +20,14 @@ domain. Only one thin adapter node and one YAML file change per domain.
             ▼
    wheel_controller (8 PIDs) ──► /mobility/effort_cmd   (u ∈ [-1,1] per joint)
             ▲                            │
- /mobility/joint_states (SI, REP-103)    ▼
+ /mobility/wheel_feedback (mobility_msgs/WheelFeedback; SI, REP-103;
+                    + /mobility/joint_states JointState mirror)   ▼
    ──────────── adapter: the ONLY per-domain node ───────────────────────────────
    mock    : built-in DC motor + inertia plant (no simulator; CI and quick checks)
    gazebo  : /joint_states → canonical;  u → motor model → N·m → *_pid_controller
    unity   : /unity/joint_states → canonical;  u → /unity/effort_cmd → MobilityBridge (motor model in Unity)
-   real    : EKF θ/ω topics → canonical;  u → deadband/limit → PWM duty → CAN → MCU → SmartElex 30D
+   real    : elec /encoder_data_* counts → steering EKF + wheel speed → canonical;
+             u → deadband/limit → /drive_command (dir + pwm) → elec mobility_can → CAN → MCU → SmartElex 30D
 ```
 
 ---
@@ -34,6 +36,7 @@ domain. Only one thin adapter node and one YAML file change per domain.
 
 ```
 ros_mobility/
+├── mobility_msgs/        WheelFeedback / WheelModuleState (docs/WHEEL_FEEDBACK.md)
 ├── mobility_core/        pure Python, no ROS; unit-tested math
 │   └── mobility_core/    kinematics.py (swerve IK + least-squares FK), pid.py, controller.py
 │                         (the 8 loops), motor_model.py, slew.py, geometry.py
@@ -43,11 +46,11 @@ ros_mobility/
 │                         scripted_drive (acceptance demo), common.py (topics, QoS, run())
 ├── mobility_hw/          one adapter per domain
 │   └── mobility_hw/      base.py (config-driven joint mapping), mock_adapter, gazebo_adapter,
-│                         unity_adapter, can_adapter + can_protocol.py
+│                         unity_adapter, can_adapter + elec_protocol.py, elec_fake_wheels
 ├── mobility_bringup/
 │   ├── launch/mobility.launch.py     the one launch file for every domain
 │   ├── config/                       geometry, common, mock, gazebo, unity, real (.yaml)
-│   └── docs/                         CAN_PROTOCOL.md, UNITY_BRIDGE.md
+│   └── docs/                         ELEC_INTERFACE.md, UNITY_BRIDGE.md, WHEEL_FEEDBACK.md
 ├── unity/                reference copy of the Unity-side files (source of truth: ~/ROS_unity)
 │   ├── Assets/Scripts/CoupledDiff/MobilityBridge.cs
 │   ├── RoverDriveController.additions.patch
@@ -81,7 +84,7 @@ only needed for their own domain.
 | **mock** | none | — | — |
 | **gazebo** | **ROS2_Autonomous_2026_27** (`~/ROS2_Autnomous_Mrt/ROS2_Autonomous_2026_27`, GitHub `iitbmartian/ROS2_Autonomous_2026_27`, branch `apratim/new-controls`) | **Launch:** `rover_bringup/launch/rover_sim.launch.py` (Gazebo Harmonic, the rover URDF, `gz_ros2_control`), included when `include_sim:=true`. **Controllers:** `steer_pid_controller` and `wheel_pid_controller` (effort controllers, spawned inactive by that launch); `gazebo_adapter` activates them through `/controller_manager/switch_controller` and deactivates `steer_controller` / `wheel_controller`. **Feedback:** `/joint_states` from `joint_state_broadcaster` (`FLE_joint`… steer, `FLD_joint`… drive). **Geometry and signs:** copied from `rover_gazebo/config/rover_kinematics.yaml` into `config/geometry.yaml` and `config/gazebo.yaml`. | Source its `install/setup.zsh` before this workspace. Its `rover_kinematics` and `explicit_pid_control` nodes still start but lose control once the switch happens (OPEN Q10). |
 | **unity** | **ROS_unity** (`~/ROS_unity`; not a git repo yet) | **`unity/`:** Unity project (Unity 6000.1.17f1). Scene `mars_1`, prefab `urdf_full_withdifferential_coupled`. Our additions: `Assets/Scripts/CoupledDiff/MobilityBridge.cs` (new) and two small methods in `RoverDriveController.cs` (see `unity/RoverDriveController.additions.patch`). **`ros_ws/`:** `ros_tcp_endpoint` (ROS-TCP-Endpoint), which `domain:=unity` starts on 127.0.0.1:10000. | Source `~/ROS_unity/ros_ws/install/setup.zsh`. The Unity project is the source of truth for the C# files; `unity/sync_from_unity.sh` refreshes the copy here. Details: [UNITY_BRIDGE.md](mobility_bringup/docs/UNITY_BRIDGE.md). |
-| **real** | **Rover EKF + MCU firmware** (team, not on this laptop yet) | Per-wheel fused EKF steer θ and wheel ω (placeholder topics `/wheel_{fl,fr,rl,rr}/steer_encoder`, the format of `rover_ekf`'s splitter). CAN frames to the motor MCU, which drives the SmartElex 30D drivers. | `python3-can` for `backend: socketcan` (the default `dryrun` needs nothing). Everything is a placeholder until OPEN_QUESTIONS Q1–Q3 are answered. |
+| **real** | **`rover_elec_ros2_2027`** (elec subdivision; zip unpacked at `~/rover_elec_ref`, `can_interfaces` built in `~/rover_elec_ref/ws`) | Message package `can_interfaces` (`DriveCommand`, `MobilityData{FL,FR,BL,BR}`), and on the rover their `can_controller` + `mobility_can` nodes, which own the CAN bus. We publish `/drive_command` and read `/encoder_data_*`, `/sensor_check_*`, `/ls_*`. Their `rover_mobility/mobility_node` is replaced by our stack and must not run. | Source their workspace before ours. Without it, `can_adapter backend:=dryrun` still runs (logs only). See `docs/ELEC_INTERFACE.md`; open points Q3, Q4, Q17–Q21. |
 
 **For localisation, use the team's `rover_ekf`** (ROS2_Autonomous_2026_27: wheel fit +
 IMU). This stack's `wheel_odometry` is off by default; it only runs for `demo:=true`.
@@ -95,11 +98,14 @@ IMU). This stack's `wheel_odometry` is off by default; it only runs for `demo:=t
 cd ~/ros_mobility
 source /opt/ros/jazzy/setup.zsh
 colcon build --symlink-install && source install/setup.zsh
-colcon test && colcon test-result --verbose    # 36 unit tests
+colcon test && colcon test-result --verbose    # 61 tests (2026-11-29)
 ```
 
+`mobility_msgs` is an ament_cmake message package, so the build needs
+`rosidl_default_generators` (part of every ROS 2 Jazzy install) and a C compiler.
+
 ### Option B: inside another colcon workspace
-Clone this repo into the workspace's `src/` and build as usual. The four packages have no
+Clone this repo into the workspace's `src/` and build as usual. The five packages have no
 build-time dependency on the other repos.
 
 ---
@@ -120,8 +126,12 @@ source ~/ROS_unity/ros_ws/install/setup.zsh && source install/setup.zsh
 ros2 launch mobility_bringup mobility.launch.py domain:=unity input:=keyboard
 ros2 launch mobility_bringup mobility.launch.py domain:=unity input:=keyboard unity_control:=twist  # Unity's own servos
 
-# Real rover (CAN dry-run until the protocol is fixed; see OPEN_QUESTIONS.md)
+# Real rover: needs the elec can_interfaces workspace sourced, and on the rover their
+# can_controller + mobility_can running (docs/ELEC_INTERFACE.md)
+source ~/rover_elec_ref/ws/install/setup.zsh
 ros2 launch mobility_bringup mobility.launch.py domain:=real input:=joy
+# bench test, no rover: fake wheel MCUs + mobility_can
+ros2 launch mobility_bringup mobility.launch.py domain:=real fake_wheels:=true input:=keyboard
 ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"   # the real rover starts disarmed
 ```
 
@@ -132,7 +142,9 @@ ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"   # the real
 | `domain` | `mock` \| `gazebo` \| `unity` \| `real` | Picks the adapter and `config/<domain>.yaml` |
 | `input` | `keyboard` (key window) \| `keyboard_terminal` \| `joy` \| `none` | Use `none` when Nav2 or a script publishes `/cmd_vel` |
 | `include_sim`, `world`, `gui` | | Gazebo only |
-| `unity_control` | `setpoint` (default) \| `effort` \| `twist` | Unity only. `setpoint`: our 8 PIDs run *inside* Unity's physics step (a tested C# port), and ROS sends setpoints, gains and enable. `effort`: PIDs run here and u goes over ROS-TCP (only stable at high Unity fps). `twist`: only `/cmd_vel`, Unity's own servos. |
+| `unity_control` | `setpoint` (default) \| `effort` \| `twist` | Unity only. `setpoint`: our 8 PIDs run *inside* Unity's physics step (a tested C# port), and ROS sends setpoints, gains and enable. `effort`: PIDs run here and u goes over ROS-TCP (only stable at high Unity fps, unless `lockstep:=true`). `twist`: only `/cmd_vel`, Unity's own servos. |
+| `lockstep` | `false` \| `true` | Unity effort mode only. Unity steps physics only when ROS answers; ROS runs on Unity's clock (`/clock`), so the frame rate drops out of the loop. See `docs/UNITY_BRIDGE.md` → Lockstep. |
+| `link` | `''` \| `rover` \| `rover_now` \| yaml path | With `lockstep:=true`: the emulated sensor/command link (`config/link_<name>.yaml`). Empty = zero link. |
 | `start_endpoint`, `ros_ip` | | Unity only: ROS-TCP endpoint |
 | `demo` | `true` \| `false` | Scripted acceptance drive, then shuts down. Also starts `wheel_odometry`. |
 | `publish_odom` | default `false` | Start `wheel_odometry` without the demo |
@@ -178,8 +190,8 @@ All modes go through the same 8 PIDs.
 | Change gains | `common.yaml` → `wheel_controller.steer.*` / `drive.*`, or per domain in `<domain>.yaml`. Override one joint with `br_drive: {kp: …}`. |
 | Change speed or turn limits | `common.yaml` → `swerve_kinematics.*` |
 | Change geometry or steer limit | `geometry.yaml` (single source for every node) |
-| Change EKF topics, joint names, signs or zero offsets | `real.yaml` → `can_adapter.joints.*` |
-| Change CAN IDs or scaling | `real.yaml` → `can_adapter.can.*`. Change the layout in `can_protocol.py`. |
+| Change elec topics, wheel order, PWM scale | `real.yaml` → `can_adapter.command_*`, `feedback_*`, `pwm_max` |
+| Change encoder scales, EKF tuning, signs or steering zero | `real.yaml` → `can_adapter.steer.*`, `drive.*`, `joints.*`, `wheels.*` (zero: `ros2 param set /can_adapter zero_steer all`) |
 | Change the joystick mapping | `common.yaml` → `teleop_joy.*` |
 | Change the PID rate | `<domain>.yaml` → `wheel_controller.update_rate` (see OPEN Q16) |
 | Add a domain | Subclass `mobility_hw.base.AdapterBase`, add `config/<domain>.yaml`, and register it in `ADAPTERS` in the launch file |
@@ -202,7 +214,11 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
 - **Controller output is u = 0** when the controller is disarmed or e-stopped, when **any
   one** of the 8 joints' feedback is stale (0.2 s), or when setpoints are stale.
 - **Dead feedback source:** the adapter stops publishing any joint whose source (EKF,
-  Gazebo, Unity) has been silent for `source_timeout` (0.15 s).
+  Gazebo, Unity) has been silent for `source_timeout` (0.15 s). On the rover this cannot
+  catch a dead wheel MCU, because `mobility_can` keeps republishing its last values (Q20,
+  Q24): see the pre-test checklist in `docs/ELEC_INTERFACE.md`.
+- **Startup guard (real):** `can_adapter` ignores a wheel until its first non-zero encoder
+  message, because `mobility_can` publishes zeros before any MCU has answered.
 - **Adapter watchdog:** each adapter sends zero 0.25 s after the last `effort_cmd`.
 - **Shutdown:** every node sends zero on Ctrl-C (CAN: 3 zero frames).
 - **Arming:** the real rover starts disarmed (`/mobility/arm`). Sim domains arm automatically.
@@ -210,11 +226,13 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
   joystick button toggle it.
 - **Unity:** the bridge drives only while our command stream is fresh. **F8** forces
   keyboard only, and it never takes over a `TrajectoryRecording`.
-- **Still required:** an MCU-side watchdog in the firmware (`docs/CAN_PROTOCOL.md`).
+- **Still required:** a command watchdog on the elec side. `mobility_can` has none, and
+  whether the MCU firmware stops the motors is unknown (OPEN Q2, `docs/ELEC_INTERFACE.md`).
 
-## Verification status (2026-11-24)
-- **`colcon test`:** 36 unit tests pass. They cover kinematics, PID, motor model, a
-  closed loop with all 8 PIDs, CAN encoding, joystick shaping and key handling.
+## Verification status (2026-11-25)
+- **`colcon test`:** 43 unit tests pass. They cover kinematics, PID, motor model, a
+  closed loop with all 8 PIDs, the steering EKF and wheel-speed estimator, the elec
+  command encoding, joystick shaping and key handling.
 - **Mock demo:** PASS.
 - **Gazebo demo** (headless, `flat.sdf`, the team's rover model): **PASS on all 11 segments**
   under the `ROVER_CONTROLS.md` §12 thresholds. Worst steering p95 is 1.9°.
@@ -224,9 +242,11 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
   test also passes: wheels parked at 0°, 43° and 90° move back and forth ≤ 0.07°. When the
   ROS stack stops, control returns to Unity's own keyboard controller. Python and C#
   controllers match exactly (`unity/parity/parity.py`).
-- **Real (CAN dry-run, fake EKF topics):** it arms, sends frames, zeros them on e-stop, and
-  sends zero frames on Ctrl-C. Killing one wheel's EKF stream stops the controller within
-  0.2 s, and it resumes when the stream returns.
+- **Real, bench** (`fake_wheels:=true`: the elec message types, 8-bit steering counts,
+  20 Hz republished feedback, mock motors): **demo PASS 11/11**, worst steering p95 2.3°,
+  with `real.yaml`'s lowered drive gains. The sim drive gains oscillated at that feedback
+  rate. Arming, e-stop (zero commands), steering zero calibration and the dryrun
+  backend were checked.
 - **Not yet tested:**
   - Gazebo slope and obstacle worlds;
   - a real joystick;
@@ -234,18 +254,21 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
   - anything on the real rover.
 
 ## Known issues
-- **Unity `unity_control:=effort` oscillates in the editor** (~10 fps puts ~100 ms of delay
-  in the loop). This is why setpoint mode, where the loops run inside Unity, is the default.
+- **Unity `unity_control:=effort` without lockstep oscillates in the editor** (~10 fps puts
+  ~100 ms of delay in the loop). Use `lockstep:=true` (2026-11-28: demo PASS at 10 and 30 fps
+  with Unity's own gains).
 - After `ros2 launch` stops, the Gazebo server from `rover_sim.launch.py` sometimes
   survives SIGINT. Clean up with `pkill -f "^gz sim "`.
-- Real-rover gains are the sim gains. They need tuning on the rover (OPEN Q15).
+- Real-rover gains: steering uses the sim gains, drive gains are lowered for the elec
+  side's 20 Hz feedback (bench-tested only). They need tuning on the rover (OPEN Q15).
 - Unity publishes no `/clock`, so `use_sim_time` stays false there.
 
 ## More documentation
 - [NODES.md](NODES.md): what the launch file starts, what each node does every tick, the
   start-up timeline and the shutdown order.
-- [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md): hardware and team answers needed, Q1–Q16.
+- [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md): hardware and team answers needed, Q1–Q24.
 - [mobility_bringup/docs/UNITY_BRIDGE.md](mobility_bringup/docs/UNITY_BRIDGE.md): the
   Unity bridge, its hand-over rules, motor model and gains.
-- [mobility_bringup/docs/CAN_PROTOCOL.md](mobility_bringup/docs/CAN_PROTOCOL.md): the
-  provisional PC ↔ MCU frame layout and the watchdog.
+- [mobility_bringup/docs/ELEC_INTERFACE.md](mobility_bringup/docs/ELEC_INTERFACE.md): how
+  the real rover connects to the elec subdivision's CAN nodes, the message types, and
+  the bench test.

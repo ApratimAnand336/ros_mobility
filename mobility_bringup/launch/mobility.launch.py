@@ -33,20 +33,33 @@ def setup(context):
     a = {k: LaunchConfiguration(k).perform(context) for k in
          ("domain", "input", "include_sim", "demo", "publish_odom", "use_sim_time",
           "extra_params", "world", "gui", "keyboard_prefix", "start_endpoint", "ros_ip",
-          "unity_control")}
+          "unity_control", "fake_wheels", "lockstep", "link")}
     domain = a["domain"]
     if domain not in ADAPTERS:
         raise RuntimeError(f"domain must be one of {list(ADAPTERS)}, got '{domain}'")
     share = get_package_share_directory("mobility_bringup")
     cfg = lambda f: os.path.join(share, "config", f)  # noqa: E731
+    lockstep = _truthy(a["lockstep"])
+    if lockstep and not (domain == "unity" and a["unity_control"] == "effort"):
+        raise RuntimeError("lockstep:=true is for domain:=unity unity_control:=effort")
     sim_time = SIM_TIME[domain] if a["use_sim_time"] == "auto" else _truthy(a["use_sim_time"])
+    if lockstep:
+        sim_time = True     # ROS time = Unity physics time (/clock from unity_adapter)
     params = [cfg("geometry.yaml"), cfg("common.yaml"), cfg(f"{domain}.yaml")]
+    link_yaml = None
+    if lockstep and a["link"]:
+        link_yaml = a["link"] if os.path.sep in a["link"] or a["link"].endswith(".yaml") \
+            else cfg(f"link_{a['link']}.yaml")
+        if not os.path.isfile(link_yaml):
+            raise RuntimeError(f"link preset not found: {link_yaml}")
+        params.append(link_yaml)
     if a["extra_params"]:
         params.append(a["extra_params"])
     p = params + [{"use_sim_time": sim_time}]
 
     acts = [LogInfo(msg=f"[mobility] domain={domain} input={a['input']} "
-                        f"use_sim_time={sim_time}")]
+                        f"use_sim_time={sim_time}"
+                        + (f" LOCKSTEP link={link_yaml or 'zero'}" if lockstep else ""))]
 
     # -- simulator / bridge ---------------------------------------------------------
     if domain == "gazebo" and _truthy(a["include_sim"]):
@@ -73,7 +86,9 @@ def setup(context):
                     "probably a leftover one, possibly on another ROS_DOMAIN_ID. Unity would "
                     "connect to it, not to this stack. Find it with: ss -ltnp | grep 10000, "
                     "and stop it (or use start_endpoint:=false if it is yours).")
-        acts.append(Node(package="ros_tcp_endpoint", executable="default_server_endpoint",
+        # The stock server with Nagle off (mobility_hw/unity_endpoint.py): without that,
+        # small messages wait up to ~40 ms for an ACK, which dominates lockstep.
+        acts.append(Node(package="mobility_hw", executable="unity_endpoint",
                          name="ros_tcp_endpoint", output="screen",
                          parameters=[{"ROS_IP": a["ros_ip"], "ROS_TCP_PORT": 10000}]))
 
@@ -94,16 +109,25 @@ def setup(context):
     if not twist_only:
         # -- domain adapter (the only domain-specific node) ---------------------------
         adapter = ADAPTERS[domain]
+        extra = [{"publish_effort": False}] if remote else []
+        if lockstep:
+            # The adapter owns /clock (from Unity's stamps), so it runs on wall time.
+            extra = [{"lockstep": True, "use_sim_time": False}]
         acts.append(Node(package="mobility_hw", executable=adapter, name=adapter,
-                         output="screen",
-                         parameters=p + ([{"publish_effort": False}] if remote else [])))
+                         output="screen", parameters=p + extra))
+
+        if domain == "real" and _truthy(a["fake_wheels"]):
+            # Bench test without a rover: stands in for the wheel MCUs + elec mobility_can.
+            acts.append(Node(package="mobility_hw", executable="elec_fake_wheels",
+                             name="elec_fake_wheels", output="screen", parameters=p))
 
         # -- identical core -----------------------------------------------------------
         acts.append(Node(package="mobility_ros", executable="swerve_kinematics",
                          name="swerve_kinematics", output="screen", parameters=p))
         acts.append(Node(package="mobility_ros", executable="wheel_controller",
                          name="wheel_controller", output="screen",
-                         parameters=p + ([{"remote": True}] if remote else [])))
+                         parameters=p + ([{"remote": True}] if remote else [])
+                         + ([{"sync_to_feedback": True}] if lockstep else [])))
     # The demo's checks read wheel odometry, so it always starts with demo:=true.
     if _truthy(a["publish_odom"]) or _truthy(a["demo"]):
         acts.append(Node(package="mobility_ros", executable="wheel_odometry",
@@ -155,8 +179,14 @@ def generate_launch_description():
         ("extra_params", "", "optional extra yaml loaded last (local overrides)"),
         ("keyboard_prefix", "gnome-terminal --wait --",
          "terminal for input:=keyboard_terminal ('' = this terminal, no stdin under launch)"),
+        ("fake_wheels", "false", "real: simulate the elec wheel nodes + mobility_can "
+                                 "(bench test of the real adapter, no rover)"),
         ("start_endpoint", "true", "unity: start ros_tcp_endpoint"),
         ("ros_ip", "127.0.0.1", "unity: ros_tcp_endpoint bind address"),
+        ("lockstep", "false", "unity effort mode: Unity steps physics only when ROS answers; "
+                              "ROS runs on Unity's clock; the link is set by link:="),
+        ("link", "", "lockstep link preset: '' = zero link, <name> = config/link_<name>.yaml "
+                     "(e.g. rover), or a yaml path"),
         ("unity_control", "setpoint", "unity: setpoint = our 8 PIDs run inside Unity's physics "
                                       "(default) | effort = PIDs here, u over TCP | twist = "
                                       "only /cmd_vel, Unity's servos drive"),

@@ -1,7 +1,9 @@
 #!/usr/bin/python3
 """8 PID loops: wheel setpoints + measured joint states -> normalised effort u in [-1, 1].
 
-Sub:  /mobility/wheel_setpoints, /mobility/joint_states, /mobility/estop (latched Bool)
+Sub:  /mobility/wheel_setpoints, /mobility/wheel_feedback (mobility_msgs/WheelFeedback;
+      feedback_msg: joint_states reads the /mobility/joint_states mirror instead),
+      /mobility/estop (latched Bool)
 Srv:  /mobility/arm (SetBool)  -- outputs stay 0 until armed (auto_arm for sim)
 Pub:  /mobility/effort_cmd (JointState, effort field = u per canonical joint)
       /mobility/diagnostics (DiagnosticArray: per-joint error/effort/saturation + state)
@@ -43,6 +45,18 @@ class WheelControllerNode(Node):
         self.sp_timeout = p("setpoint_timeout", 0.3)
         self.armed = bool(p("auto_arm", False))
         self.remote = bool(p("remote", False))
+        # sync_to_feedback: run the 8 loops once per new feedback message (dt = the real time
+        # since the last run) and hold u in between, instead of every update_rate tick on
+        # possibly stale data. Use with the adapter's publish_on_new_data, so a message means
+        # a new measurement (Unity: once per frame; rover: once per mobility_can message).
+        # The timer keeps running the safety state machine. Default off; on in Unity lockstep.
+        self.sync = bool(p("sync_to_feedback", False))
+        self.sync_max_dt = float(p("sync_max_dt", 0.25))
+        self.last_ctl_time = None
+        # In sync mode each u answers one feedback message: dt comes from the feedback
+        # stamps (when stamped) and the effort_cmd carries that same stamp, so whoever
+        # sent the feedback can tell which command answers it (Unity lockstep waits on it).
+        self.fb_stamp = None
 
         steer = self._gains("steer", PIDGains(kp=3.0, ki=1.0, kd=0.1, i_limit=0.3,
                                               d_filter_tau=0.01, deadzone=0.002))
@@ -65,7 +79,7 @@ class WheelControllerNode(Node):
         self.last_u = {j: 0.0 for j in self.geo.joints}
 
         self.create_subscription(JointState, C.SETPOINTS, self.on_setpoints, 10)
-        self.create_subscription(JointState, C.JOINT_STATES, self.on_feedback, 10)
+        C.subscribe_feedback(self, self.on_feedback)
         self.create_subscription(Bool, C.ESTOP, self.on_estop, C.STATE_SUB)
         self.create_service(SetBool, C.ARM_SRV, self.on_arm)
         self.eff_pub = self.create_publisher(JointState, C.EFFORT_CMD, 10)
@@ -105,13 +119,15 @@ class WheelControllerNode(Node):
         self.sp_rates = {j: vel[j] for j in self.geo.steer_joints if j in vel}
         self.setpoints, self.sp_time = sp, self.get_clock().now()
 
-    def on_feedback(self, msg):
-        pos, vel, _ = C.joint_state_to_dicts(msg)
+    def on_feedback(self, pos, vel, present, st, _msg):
         self.pos.update(pos)
         self.vel.update(vel)
         now = self.get_clock().now()
-        for j in msg.name:
+        for j in present:
             self.fb_time[j] = now
+        self.fb_stamp = st if (st.sec or st.nanosec) else None
+        if self.sync and not self.remote:
+            self.step(from_feedback=True)
 
     def on_estop(self, msg):
         self.estop = msg.data
@@ -128,7 +144,7 @@ class WheelControllerNode(Node):
     def _age(self, t):
         return float("inf") if t is None else (self.get_clock().now() - t).nanoseconds * 1e-9
 
-    def step(self):
+    def step(self, from_feedback=False):
         if self.estop:
             state = "estop"
         elif not self.armed:
@@ -145,6 +161,7 @@ class WheelControllerNode(Node):
             if state == "running":
                 self.get_logger().info(text)
                 self.ctl.reset()       # fresh integrators every time we (re)start
+                self.last_ctl_time = None
             else:
                 self.get_logger().warn(text)
             self.state = state
@@ -153,12 +170,23 @@ class WheelControllerNode(Node):
             self.en_pub.publish(Bool(data=state == "running"))
             return
         if state == "running":
-            u = self.ctl.update(self.setpoints, self.pos, self.vel, self.dt, self.sp_rates)
+            dt = self.dt
+            if self.sync:
+                if not from_feedback:
+                    return             # hold u until the next measurement
+                now = (self.fb_stamp.sec + self.fb_stamp.nanosec * 1e-9) \
+                    if self.fb_stamp is not None else self.get_clock().now().nanoseconds * 1e-9
+                if self.last_ctl_time is not None:
+                    dt = min(self.sync_max_dt, max(1e-3, now - self.last_ctl_time))
+                self.last_ctl_time = now
+            u = self.ctl.update(self.setpoints, self.pos, self.vel, dt, self.sp_rates)
         else:
             u = {j: 0.0 for j in self.geo.joints}
         self.last_u = u
         names = self.geo.joints
-        self.eff_pub.publish(C.make_joint_state(self.get_clock().now().to_msg(), names,
+        stamp = self.fb_stamp if (from_feedback and self.fb_stamp is not None) \
+            else self.get_clock().now().to_msg()
+        self.eff_pub.publish(C.make_joint_state(stamp, names,
                                                 effort=[u.get(j, 0.0) for j in names]))
 
     def publish_diag(self):

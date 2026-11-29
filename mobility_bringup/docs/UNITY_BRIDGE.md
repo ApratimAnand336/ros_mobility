@@ -165,3 +165,77 @@ FPS=10 ~/ROS_unity/unity/Tools/MobilityBridgeTest/run_bridge_test.sh <tag> [extr
   integral working against the scrub). That's within spec; raise `steer.ki` if it matters.
 - **Unity's mode 5 (`ExplicitPidController`)** is left as is: keyboard mode 5 still uses it.
   Retire it once the bridge has been used for a while.
+
+## Lockstep (effort mode), 2026-11-28
+
+`ros2 launch mobility_bringup mobility.launch.py domain:=unity unity_control:=effort lockstep:=true [link:=rover|rover_now]`
+
+**Why.** In plain effort mode the loop runs ROS → TCP → Unity, and Unity only exchanges
+messages once per *rendered frame* and runs its physics steps in a burst per frame. At 10 fps
+that is 100+ ms of bursty delay inside every PID loop, set by the GPU and the scene rather
+than by anything that resembles the rover. Lockstep removes Unity's timing completely, and the
+link emulator then adds the rover's link back on purpose.
+
+**How one exchange goes:**
+```
+Unity  : publish /unity/joint_states, stamped with physics time t        (then WAIT)
+adapter: /clock = t  ->  link emulator (sample? delay? drop?)  ->  /mobility/wheel_feedback
+         (+ JointState mirror; header.stamp = arrival t, module sample_time = emulated sample time)
+controller (sync_to_feedback, use_sim_time): one u per feedback, stamped like the feedback
+adapter: command delay  ->  /unity/step_cmd [t, duration, u x8]
+Unity  : `duration` of physics steps with that u (Physics.simulationMode = Script), publish, wait
+```
+- Unity side (`MobilityBridge.cs`): engages lockstep when `/unity/step_cmd` arrives; runs as many
+  exchanges per frame as fit in `lockstepFrameBudget` (pumps ROS-TCP's queue itself); calls
+  the rover's own per-step scripts (`RockerDifferentialCoupler.FixedUpdate`) before each
+  `Physics.Simulate`; re-sends its state if no answer within 0.25 s; hands back to the
+  keyboard when answers stop (0.5 s). `RoverDriveController` is untouched.
+- ROS side (`unity_adapter` with `lockstep: true`): owns `/clock`, the link emulator
+  (`mobility_core/link_emulator.py`) and the watchdog (on Unity's clock). The launch sets
+  `use_sim_time` for all nodes except the adapter and `sync_to_feedback` on the controller.
+- Endpoint: the launch now starts `mobility_hw/unity_endpoint` = the stock ROS-TCP server with
+  `TCP_NODELAY` and `TCP_QUICKACK`. Without that, Nagle + delayed ACK made every exchange wait
+  ~38 ms (26 vs 520 exchanges/s measured).
+
+**Link presets** (`config/link_<name>.yaml`, all values in `unity_adapter.link.*`):
+
+| preset | feedback | command | sensor model |
+|---|---|---|---|
+| (empty) | every 10 ms, no delay | no delay | ideal |
+| `rover` (target: mobility_can publishes on receive) | 55 Hz, +4..8 ms | +4..8 ms | 12-bit steer, drive speed from counts |
+| `rover_now` (today: 20 Hz re-publish) | 20 Hz, +4..26 ms | +4..8 ms | 8-bit steer, drive speed from counts |
+
+The preset numbers are provisional until the bench measures them.
+Randomness (jitter, drops, noise) is seeded and keyed to sim time, so it repeats exactly.
+
+**Results (headless, flat ground, Unity gains kp 5.5, measured on branch `pid_auto` 2026-11-28):**
+
+| run | real-time factor | demo | worst steer p95 |
+|---|---|---|---|
+| zero link, 10 fps (run a / b) | 0.60x | FAIL 3.23° / PASS 2.81° (`explicit_aim`, limit 3°) | 3.2 / 2.8° |
+| zero link, 30 fps | 1.08x | PASS | 3.0° |
+| `rover`, 10 fps | 0.39x | PASS | 2.8° |
+| `rover_now`, 10 fps | 0.51x | FAIL (`explicit_aim` 3.27°) | 3.3° |
+| (before: effort without lockstep, 30 fps) | 1x | FAIL, 21-30° oscillation | |
+
+- Frame rate no longer changes the result (10 vs 30 fps agree within ~0.2° per segment).
+- Not bit-identical run to run (~0.1-0.4° per segment): setpoint/grader nodes run on sim-time
+  timers that race the feedback on each clock tick. `explicit_aim` sits on its 3° limit.
+- Speed: at 10 fps only `lockstepFrameBudget` (50 ms) of each 100 ms frame steps physics;
+  raise it for headless runs. It slows down, never speeds up the physics.
+
+**Testing it:** `tools/run_lockstep_test.sh <tag>` (env `FPS`, `LAUNCH`, `WORK`); delete
+`$WORK/project` afterwards (disk).
+
+## Branches and the Unity project (2026-11-29)
+
+`~/ROS_unity` is one working copy shared by every branch of this repo.
+- `MobilityBridge.cs` is the same on `main` and `pid_auto` (lockstep, physics stamps, the
+  applied-duty echo on `/unity/controller_state` in effort modes).
+- `MobilityPid.cs`: `main`'s copy (`unity/`) is the classic PID that matches `main`'s
+  `pid.py` (`unity/parity`). The Unity project currently holds `pid_auto`'s extended copy
+  (2-DOF reference, friction feedforward, Smith predictor). Every extension is off unless
+  its gain is non-zero, and `main` never sends those gains, so Unity runs the classic PID
+  with either copy. `unity/sync_from_unity.sh` therefore copies `MobilityPid.cs` only with
+  `SYNC_PID=1`.
+

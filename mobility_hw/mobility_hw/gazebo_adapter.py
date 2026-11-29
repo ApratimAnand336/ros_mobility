@@ -9,6 +9,7 @@ At startup it switches those effort controllers on and the ideal position/veloci
 controllers off, so exactly one control law owns the 8 joints.
 """
 from controller_manager_msgs.srv import SwitchController
+from mobility_msgs.msg import WheelFeedback
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float64MultiArray
 
@@ -21,6 +22,8 @@ from .sim_motor import DRIVE_DEFAULT, STEER_DEFAULT, motor_params
 
 
 class GazeboAdapter(AdapterBase):
+    FEEDBACK_SOURCE = WheelFeedback.SOURCE_GAZEBO
+
     def __init__(self):
         super().__init__("gazebo_adapter", default_rate=100.0)
         self.steer_motor = motor_params(self, "steer_motor", STEER_DEFAULT)
@@ -73,6 +76,7 @@ class GazeboAdapter(AdapterBase):
     def step(self):
         self.publish_joint_states()
         u = self.current_effort() if self.switched else {j: 0.0 for j in self.geo.joints}
+        self.applied = dict(u)
         steer, drive = [], []
         for w in self.order:
             s, d = f"{w}_steer", f"{w}_drive"

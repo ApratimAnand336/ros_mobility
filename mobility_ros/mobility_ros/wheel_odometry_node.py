@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Wheel odometry: least-squares body twist from all 4 wheels, integrated to a pose.
 
-Sub:  /mobility/joint_states
+Sub:  /mobility/wheel_feedback (feedback_msg: joint_states -> the JointState mirror)
 Pub:  /mobility/wheel_odom (nav_msgs/Odometry, odom -> base_link). Feed it to the EKF.
 TF:   off by default (publish_tf), because the EKF normally owns odom -> base_link.
 """
@@ -10,7 +10,6 @@ import math
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
 
 from mobility_core import body_twist_from_wheels
 
@@ -32,10 +31,9 @@ class WheelOdometryNode(Node):
         if self.publish_tf:
             from tf2_ros import TransformBroadcaster
             self.tf = TransformBroadcaster(self)
-        self.create_subscription(JointState, C.JOINT_STATES, self.on_js, 10)
+        C.subscribe_feedback(self, self.on_js)
 
-    def on_js(self, msg):
-        pos, vel, _ = C.joint_state_to_dicts(msg)
+    def on_js(self, pos, vel, _present, _stamp, _msg):
         if not all(j in pos for j in self.geo.steer_joints) or \
                 not all(j in vel for j in self.geo.drive_joints):
             return

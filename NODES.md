@@ -68,14 +68,15 @@ Gazebo and the team's nodes, plus 4 of ours: `gazebo_adapter`, `swerve_kinematic
      ▼
  wheel_controller   100 Hz (gazebo: 200) ──► /mobility/effort_cmd  (u ∈ [-1, 1] × 8)
      ▲                                  └─► /mobility/diagnostics (5 Hz)
-     │ /mobility/joint_states (θ, θ̇, ω; canonical)
+     │ /mobility/wheel_feedback (WheelFeedback: θ, θ̇, ω + flags/extras; canonical)
  ADAPTER  ◄──────────────────────────────── /mobility/effort_cmd
-     │  in:  simulator / EKF feedback → renamed, sign- and scale-corrected → /mobility/joint_states
+     │  in:  simulator / EKF feedback → renamed, sign- and scale-corrected → /mobility/wheel_feedback
+     │       (+ the same values as a JointState on /mobility/joint_states)
      │  out: u → torque (sim) or PWM duty (real)
      ▼
  mock plant │ Gazebo effort controllers │ Unity bridge │ CAN → MCU → SmartElex 30D
                                                    │
- wheel_odometry ◄── /mobility/joint_states ──► /mobility/wheel_odom
+ wheel_odometry ◄── /mobility/wheel_feedback ──► /mobility/wheel_odom
 ```
 
 **One loop, start to finish:**
@@ -118,7 +119,10 @@ All four subclass `AdapterBase` (`mobility_hw/base.py`). The base class handles:
 - **Ingest** (`start_joint_state_ingest`). It subscribes to every distinct source topic.
   For each sample it computes `value = sign·scale·raw + offset` and stores the latest one.
   Steer joints also pass their rate through when the source has one.
-- **`publish_joint_states()`** sends the latest values on `/mobility/joint_states`.
+- **`publish_joint_states()`** sends the latest values on `/mobility/wheel_feedback`
+  (`mobility_msgs/WheelFeedback`, with per-module flags, seq, sample_time and extras) and,
+  in the same call with the same stamp, on `/mobility/joint_states` (JointState mirror).
+  See [WHEEL_FEEDBACK.md](mobility_bringup/docs/WHEEL_FEEDBACK.md).
   A joint whose source has sent nothing for `source_timeout` (0.15 s) is left out, so
   a dead EKF or simulator stream can't be re-sent forever as a frozen value. The
   controller then sees that joint go stale and stops. Mock joints have no external
@@ -284,7 +288,8 @@ On Ctrl-C (or when the demo ends):
 | `/mobility/estop` | Bool, latched | teleop (or anything) → swerve_kinematics, wheel_controller, can_adapter |
 | `/mobility/steer_aim` | Float64 | swerve_kinematics → teleop |
 | `/mobility/wheel_setpoints` | JointState | swerve_kinematics → wheel_controller, scripted_drive |
-| `/mobility/joint_states` | JointState | adapter → wheel_controller, swerve_kinematics (seed), wheel_odometry, scripted_drive |
+| `/mobility/wheel_feedback` | mobility_msgs/WheelFeedback | adapter → wheel_controller, swerve_kinematics (seed), wheel_odometry (param `feedback_msg: joint_states` switches them to the mirror) |
+| `/mobility/joint_states` | JointState (mirror of wheel_feedback) | adapter → scripted_drive, autotune, RViz / tools |
 | `/mobility/effort_cmd` | JointState (effort) | wheel_controller → adapter |
 | `/mobility/wheel_odom` | Odometry | wheel_odometry → Nav2 / EKF / scripted_drive |
 | `/mobility/controller_gains` | String (JSON), latched | wheel_controller → autotune (resolved per-joint gains, refreshed on every change) |
@@ -298,7 +303,8 @@ On Ctrl-C (or when the demo ends):
 **Useful checks while the stack runs:**
 ```zsh
 ros2 node list                                   # check which nodes are up
-ros2 topic hz /mobility/joint_states             # adapter alive
+ros2 topic hz /mobility/wheel_feedback           # adapter alive
+python3 tools/check_wheel_feedback.py 10         # flags, seq, sample age; mirror == feedback
 ros2 topic echo /mobility/diagnostics --once     # controller state and per-joint error
 rqt_graph                                        # see the graph above, live
 ```

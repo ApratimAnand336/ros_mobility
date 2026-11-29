@@ -1,7 +1,9 @@
 #!/usr/bin/python3
 """8 PID loops: wheel setpoints + measured joint states -> normalised effort u in [-1, 1].
 
-Sub:  /mobility/wheel_setpoints, /mobility/joint_states, /mobility/estop (latched Bool)
+Sub:  /mobility/wheel_setpoints, /mobility/wheel_feedback (mobility_msgs/WheelFeedback;
+      feedback_msg: joint_states reads the /mobility/joint_states mirror instead),
+      /mobility/estop (latched Bool)
 Srv:  /mobility/arm (SetBool)  -- outputs stay 0 until armed (auto_arm for sim)
 Pub:  /mobility/effort_cmd (JointState, effort field = u per canonical joint)
       /mobility/diagnostics (DiagnosticArray: per-joint error/effort/saturation + state)
@@ -79,7 +81,7 @@ class WheelControllerNode(Node):
         self.last_u = {j: 0.0 for j in self.geo.joints}
 
         self.create_subscription(JointState, C.SETPOINTS, self.on_setpoints, 10)
-        self.create_subscription(JointState, C.JOINT_STATES, self.on_feedback, 10)
+        C.subscribe_feedback(self, self.on_feedback)
         self.create_subscription(Bool, C.ESTOP, self.on_estop, C.STATE_SUB)
         self.create_service(SetBool, C.ARM_SRV, self.on_arm)
         self.eff_pub = self.create_publisher(JointState, C.EFFORT_CMD, 10)
@@ -169,14 +171,12 @@ class WheelControllerNode(Node):
         self.sp_rates = {j: vel[j] for j in self.geo.steer_joints if j in vel}
         self.setpoints, self.sp_time = sp, self.get_clock().now()
 
-    def on_feedback(self, msg):
-        pos, vel, _ = C.joint_state_to_dicts(msg)
+    def on_feedback(self, pos, vel, present, st, _msg):
         self.pos.update(pos)
         self.vel.update(vel)
         now = self.get_clock().now()
-        for j in msg.name:
+        for j in present:
             self.fb_time[j] = now
-        st = msg.header.stamp
         self.fb_stamp = st if (st.sec or st.nanosec) else None
         if self.sync and not self.remote:
             self.step(from_feedback=True)

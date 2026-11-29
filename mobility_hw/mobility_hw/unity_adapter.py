@@ -30,6 +30,8 @@ reach the loop at all, only the emulated link does.
 import math
 import time
 
+from builtin_interfaces.msg import Time
+from mobility_msgs.msg import WheelFeedback
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Float64MultiArray
 
@@ -44,7 +46,14 @@ from .base import AdapterBase
 from .sim_motor import DRIVE_DEFAULT, STEER_DEFAULT, motor_params
 
 
+def _time_msg(t):
+    sec = int(math.floor(t))
+    return Time(sec=sec, nanosec=min(999999999, int(round((t - sec) * 1e9))))
+
+
 class UnityAdapter(AdapterBase):
+    FEEDBACK_SOURCE = WheelFeedback.SOURCE_UNITY
+
     def __init__(self):
         super().__init__("unity_adapter", default_rate=100.0)
         self.steer_motor = motor_params(self, "steer_motor", STEER_DEFAULT)
@@ -79,6 +88,7 @@ class UnityAdapter(AdapterBase):
         if not self.publish_effort:
             return
         u = self.current_effort()
+        self.applied = dict(u)
         steer = [self._out(f"{w}_steer", u[f"{w}_steer"], self.steer_motor) for w in self.order]
         drive = [self._out(f"{w}_drive", u[f"{w}_drive"], self.drive_motor) for w in self.order]
         self.pub.publish(Float64MultiArray(data=steer + drive))
@@ -180,10 +190,11 @@ class UnityAdapter(AdapterBase):
         stamp = msg.header.stamp
         for s in self.emu.due_feedback(t):
             names = [j for j in self.geo.joints if j in s.pos or j in s.vel]
-            nan = float("nan")
-            self.js_pub.publish(C.make_joint_state(
-                stamp, names, position=[s.pos.get(j, nan) for j in names],
-                velocity=[s.vel.get(j, nan) for j in names]))
+            # stamp = arrival (the controller echoes it); sample_time = when the emulated
+            # link sampled it, so the link delay is visible in the message.
+            self.mark_new(names)
+            self.publish_feedback(stamp, names, s.pos, s.vel,
+                                  sample_time=_time_msg(s.t_sample))
             self.pending += 1
         if self.pending:
             self.sent_stamps = (self.sent_stamps + [t])[-20:]

@@ -3,7 +3,7 @@
 
 Sub:  /cmd_vel (TwistStamped, or Twist if cmd_vel_stamped:=false)
       /mobility/steer_mode (String, latched)  ackermann | crab | explicit
-      /mobility/joint_states (seed steer setpoints once, so startup never snaps)
+      /mobility/wheel_feedback (seed steer setpoints once, so startup never snaps)
       /mobility/estop (Bool)
 Pub:  /mobility/wheel_setpoints (JointState: *_steer position = angle, velocity = angle
       rate (for feedforward); *_drive velocity = wheel speed)
@@ -53,7 +53,7 @@ class SwerveKinematicsNode(Node):
             self.create_subscription(Twist, C.CMD_VEL, self.on_cmd, 10)
         self.create_subscription(String, C.STEER_MODE, self.on_mode, C.STATE_SUB)
         self.create_subscription(Bool, C.ESTOP, self.on_estop, C.STATE_SUB)
-        self.create_subscription(JointState, C.JOINT_STATES, self.on_feedback, 10)
+        C.subscribe_feedback(self, self.on_feedback)
         self.sp_pub = self.create_publisher(JointState, C.SETPOINTS, 10)
         self.aim_pub = self.create_publisher(Float64, C.STEER_AIM, 10)
         self.create_timer(self.dt, self.step)
@@ -80,10 +80,9 @@ class SwerveKinematicsNode(Node):
         if self.estop:
             self.kin.reset_motion()
 
-    def on_feedback(self, msg):
+    def on_feedback(self, pos, _vel, _present, _stamp, _msg):
         if self.seeded:
             return
-        pos, _, _ = C.joint_state_to_dicts(msg)
         if all(j in pos for j in self.geo.steer_joints):
             self.kin.seed([pos[j] for j in self.geo.steer_joints])
             self.seeded = True

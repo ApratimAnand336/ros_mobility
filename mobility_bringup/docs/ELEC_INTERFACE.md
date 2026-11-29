@@ -15,7 +15,8 @@ elec:                                                    can_controller (python-
                                               wheel MCUs FR=1 FL=2 BR=3 BL=4 → PWM/DIR → SmartElex 30D
 feedback:  MCUs → can_controller → /can_messages_received → mobility_can
            → /encoder_data_{FL,FR,BL,BR} (MobilityData{FL..}), /sensor_check_{fl..}, /ls_{fl..}
-           → can_adapter (steering EKF, wheel speed) → /mobility/joint_states
+           → can_adapter (steering EKF, wheel speed) → /mobility/wheel_feedback
+                                                       (+ /mobility/joint_states mirror)
 ```
 - **Our stack replaces the elec `rover_mobility/mobility_node`.** That node holds their
   kinematics ("VroomVroom"), the per-wheel steering EKF and their PIDs. Don't run both:
@@ -60,6 +61,13 @@ CAN frames, for reading `candump` (`arbitration_id.py`, `mobility_can.py`):
   = forward) and `cmd_sign` (motor wiring). They are checked on a test stand (Q4, Q5).
 - **Commands.** `shape_duty` (deadband lift, `max_duty` cap) → `(direction, pwm)`. Zeros
   are sent on e-stop, disarm, controller silence and shutdown (3×).
+- **Startup guard** (`startup_guard: true`). `mobility_can` publishes zeros before any
+  MCU frame arrives; a wheel is ignored until its first message with a non-zero raw field
+  (details and the edge case in [WHEEL_FEEDBACK.md](WHEEL_FEEDBACK.md) §8).
+- **Feedback out.** `mobility_msgs/WheelFeedback`: θ, θ̇, ω, the unwrapped drive angle,
+  the EKF angle variance, the applied u, mag/imu health (`/sensor_check_*`) and the limit
+  switch (`/ls_*`), plus *_NEW flags (set on the ticks where a message arrived). See
+  [WHEEL_FEEDBACK.md](WHEEL_FEEDBACK.md).
 - **Steering zero.** Point the wheels straight, then run
   `ros2 param set /can_adapter zero_steer all` (or `fl` …). Copy the logged offsets into
   `real.yaml` → `wheels.<w>`.
@@ -72,16 +80,56 @@ ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"
 ```
 `elec_fake_wheels` stands in for the MCUs plus `mobility_can`. It reads `/drive_command`
 in the same order, runs the mock motor model, and publishes what the real chain does:
-8-bit mag counts, a signed 16-bit drive counter, no timestamps, at 20 Hz. **Result
+8-bit mag counts, a signed 16-bit drive counter, no timestamps, at 20 Hz, and (since
+2026-11-29) all-zero messages for the first `boot_delay` (1 s) like `mobility_can` before
+any MCU frame; then the drive counter starts at `initial_drive_count` (1000) so the first
+real frame is non-zero (motion unchanged). **Result
 2026-11-25:** demo PASS 11/11 with `real.yaml`'s drive gains, worst steering p95 2.3°.
 With the sim drive gains (kp 0.3, ki 1.0) the drive loop oscillated at about 3.5 Hz,
 because of the 20 Hz refresh. That's why `real.yaml` lowers them.
+
+## Pre-test checklist (feedback chain), before every rover test
+
+`mobility_can` republishes stored values on a timer, so three failures are **invisible to
+our software** until the elec side changes (OPEN Q20/Q24). Check them by hand. Run the
+stack with the wheels off the ground and the controller **disarmed**.
+
+1. **Every wheel MCU is really answering (dead-MCU check).** A dead MCU keeps "sending"
+   its last values, so `feedback_stale` never trips.
+   - `mobility_can` logs `Node <id> may be screwed` when a heartbeat fails: there must
+     be **none** in its output.
+   - Turn each wheel by hand, one at a time: its `/encoder_data_<W>` values must change
+     (`ros2 topic echo /encoder_data_FL` …), and only that wheel's.
+   - Per wheel: `python3 tools/check_wheel_feedback.py 10` shows `STEER_NEW`/`DRIVE_NEW`
+     at about 20 % (20 Hz data on the 100 Hz tick). That only proves messages arrive,
+     not that the MCU is alive: the hand test is the real check.
+2. **No zero data at startup.** Start `mobility_can` and our stack, then power the wheel
+   MCUs (or start with them powered and watch the first seconds):
+   - `can_adapter` must log `<w>: first non-zero encoder data after N all-zero msgs` for
+     each wheel, and the controller must stay `feedback_stale` until all four did.
+   - If a wheel stays in `only all-zero encoder data so far from <w>`: its MCU isn't
+     sending, or it really reads all zeros (nudge it). Never just turn `startup_guard` off.
+   - Steering angles in `/mobility/wheel_feedback` match the real wheel directions
+     (after the zero calibration) before arming.
+3. **The EKF is not locked onto stale data.** A repeated message is fused as a new
+   measurement, so the EKF can become overconfident about an old angle.
+   - Turn a wheel by hand quickly and stop: `steer_position` follows and settles within
+     about 0.2 s, with no lag or overshoot that grows over the test.
+   - `steer_position_variance` stays roughly constant over a run (it should not shrink
+     towards 0 while the wheel is moving).
+   - If either fails, raise Q24(a) with elec before closed-loop tests.
+
+Also: `mobility_can`'s heartbeat log and `/sensor_check_*` health go into the message's
+`HEALTH_REPORTED`/`MAG_OK`/`IMU_OK` flags, but nothing acts on them yet.
 
 ## Known gaps on the elec side (to raise with them)
 - **No timestamps; feedback republished at a fixed 20 Hz** (`pubthread`, `sleep(0.05)`).
   A dead MCU keeps sending its last values, so our stale check can't see it. Speed
   estimation also has to use the arrival time. Ask for publish-on-receive with a header
-  stamp, plus a heartbeat-status topic.
+  stamp, plus a heartbeat-status topic. The full list of asks is **OPEN Q24**.
+- **Zeros before the first frame**: value arrays start at 0 and are published from
+  startup (guarded by our `startup_guard`).
+- **Currents decoded but not published** (their TODO #7).
 - **No command watchdog in `mobility_can`** (its own TODO #1). We don't know whether the
   MCU firmware stops the motors when commands stop.
 - `can_controller` channel is hard-coded `vcan0`.

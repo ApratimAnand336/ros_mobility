@@ -21,6 +21,14 @@ Actuation (u in [-1, 1] -> /drive_command, can_interfaces/DriveCommand):
   arrays in command_order (mobility_can sends index i to node [FR, FL, BR, BL][i]).
   Zero commands on e-stop, controller silence (effort_timeout) and shutdown.
 
+Startup guard (startup_guard, default true): mobility_can publishes all-zero values before
+any wheel MCU has answered, so a wheel's data is ignored until its first message with a
+non-zero raw field (docs/WHEEL_FEEDBACK.md §8). Until then that wheel is not published and
+the controller stays in feedback_stale. Disable with startup_guard:=false.
+
+Feedback out: /mobility/wheel_feedback (with EKF variance, unwrapped drive angle, applied
+u, mag/imu health and the limit switch) + the /mobility/joint_states mirror.
+
 Steering zero calibration (wheels straight, then):
   ros2 param set /can_adapter zero_steer all      # or fl / fr / bl / br
   The new offsets are logged; copy them into real.yaml (wheels.<w>.mag_offset / quad_offset).
@@ -32,18 +40,21 @@ backend: elec (needs can_interfaces built from rover_elec_ros2_2027 and sourced)
 import math
 
 from rcl_interfaces.msg import SetParametersResult
+from mobility_msgs.msg import WheelFeedback
 from std_msgs.msg import Bool, Int8MultiArray
 
 from mobility_core.estimators import SteerEstimator, TickVelocity
 from mobility_ros import common as C
 
 from .base import AdapterBase
-from .elec_protocol import counts_to_rad, duty_to_dir_pwm, field, shape_duty
+from .elec_protocol import counts_to_rad, duty_to_dir_pwm, field, frame_has_data, shape_duty
 
 WHEELS = ("fl", "fr", "bl", "br")
 
 
 class CanAdapter(AdapterBase):
+    FEEDBACK_SOURCE = WheelFeedback.SOURCE_REAL
+
     def __init__(self):
         super().__init__("can_adapter", default_rate=100.0)
         p = lambda n, d: C.param(self, n, d)  # noqa: E731
@@ -78,6 +89,9 @@ class CanAdapter(AdapterBase):
         self.health = {w: [1, 1] for w in WHEELS}      # [mag_ok, imu_ok]
         self.limit = {w: 0 for w in WHEELS}
         self.pending_zero = set()
+        self.startup_guard = bool(p("startup_guard", True))
+        self.seen = set()                              # wheels that sent a non-zero frame
+        self.zero_frames = {w: 0 for w in WHEELS}
         self.last_step = None
         self.estop = False
 
@@ -132,17 +146,34 @@ class CanAdapter(AdapterBase):
         t = now.nanoseconds * 1e-9
         mag, quad = field(msg, "explicit_mag", w), field(msg, "explicit_quad", w)
         imu, dq = field(msg, "explicit_imu", w), field(msg, "drive_quad", w)
+        if self.startup_guard and w not in self.seen:
+            if not frame_has_data(mag, quad, imu, dq):
+                self.zero_frames[w] += 1           # reported from step()
+                return
+            self.seen.add(w)
+            self.get_logger().info(f"{w}: first non-zero encoder data after "
+                                   f"{self.zero_frames[w]} all-zero msgs, using it")
+        got = []
         if mag is not None and quad is not None:
             self.raw[w] = (float(mag), float(quad))
             self.z[w] = (counts_to_rad(mag, self.mag_cpr, self.mag_off[w]),
                          counts_to_rad(quad, self.quad_cpr, self.quad_off[w]),
                          None if imu is None else float(imu) * self.imu_scale)
             self.src_time[f"{w}_steer"] = now
+            got.append(f"{w}_steer")
         if dq is not None:
             self.vel_est[w].add(t, dq)
             self.src_time[f"{w}_drive"] = now
-        if (mag is not None and quad is not None) or dq is not None:
+            got.append(f"{w}_drive")
+        if got:
             self.new_data = True
+            self.mark_new(got)
+
+    def module_health(self, wheel):
+        if self.DriveCommand is None:
+            return None                     # dryrun: no sensor topics
+        mag_ok, imu_ok = self.health[wheel]
+        return bool(mag_ok), bool(imu_ok), bool(self.limit[wheel])
 
     def _on_health(self, w, msg):
         if len(msg.data) >= 2:
@@ -161,6 +192,9 @@ class CanAdapter(AdapterBase):
     # -- zero calibration ----------------------------------------------------
     def _on_params(self, params):
         for prm in params:
+            if prm.name == "startup_guard":
+                self.startup_guard = bool(prm.value)
+                self.get_logger().info(f"startup_guard = {self.startup_guard}")
             if prm.name == "zero_steer" and prm.value:
                 v = str(prm.value).lower()
                 if v not in WHEELS + ("all",):
@@ -188,6 +222,14 @@ class CanAdapter(AdapterBase):
         self.last_step = t
         if self.pending_zero:
             self._apply_zero()
+        waiting = [w for w in WHEELS if self.zero_frames[w] and w not in self.seen]
+        if self.startup_guard and waiting:
+            self.get_logger().warn(
+                "only all-zero encoder data so far from " + ", ".join(
+                    f"{w} ({self.zero_frames[w]} msgs)" for w in waiting) +
+                ": no frame from these wheel MCUs yet? Ignoring them (startup_guard). A wheel "
+                "that really reads all zeros: nudge it or set startup_guard false",
+                throttle_duration_sec=5.0)
         for w in WHEELS:
             est = self.est[w]
             est.predict(dt)
@@ -200,9 +242,13 @@ class CanAdapter(AdapterBase):
             if est.initialised:
                 self.pos[s.canonical] = s.to_canonical(est.theta)
                 self.vel[s.canonical] = s.rate_to_canonical(est.theta_dot)
+                self.var[s.canonical] = s.scale ** 2 * float(est.P[0, 0])
             r = self.vel_est[w].rate(t)
             if r is not None:
                 self.vel[d.canonical] = d.rate_to_canonical(r * 2.0 * math.pi / self.ticks_per_rev)
+            if self.vel_est[w].unwrapped is not None:
+                self.drive_pos[d.canonical] = d.rate_to_canonical(
+                    self.vel_est[w].unwrapped * 2.0 * math.pi / self.ticks_per_rev)
         self.publish_joint_states()
         self.send(self.current_effort())
 
@@ -220,6 +266,7 @@ class CanAdapter(AdapterBase):
         return out
 
     def send(self, u):
+        self.applied = {j: 0.0 if self.estop else u[j] for j in self.geo.joints}
         ddir, dpwm, sdir, spwm = self.commands(u)
         if self.DriveCommand is None:
             self.get_logger().info(f"drive_command (order {self.order}) drive dir {ddir} pwm {dpwm} "

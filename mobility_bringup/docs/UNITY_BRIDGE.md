@@ -179,7 +179,8 @@ link emulator then adds the rover's link back on purpose.
 **How one exchange goes:**
 ```
 Unity  : publish /unity/joint_states, stamped with physics time t        (then WAIT)
-adapter: /clock = t  ->  link emulator (sample? delay? drop?)  ->  /mobility/joint_states
+adapter: /clock = t  ->  link emulator (sample? delay? drop?)  ->  /mobility/wheel_feedback
+         (+ JointState mirror; header.stamp = arrival t, module sample_time = emulated sample time)
 controller (sync_to_feedback, use_sim_time): one u per feedback, stamped like the feedback
 adapter: command delay  ->  /unity/step_cmd [t, duration, u x8]
 Unity  : `duration` of physics steps with that u (Physics.simulationMode = Script), publish, wait

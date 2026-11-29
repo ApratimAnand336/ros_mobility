@@ -42,3 +42,12 @@ def test_field_reads_suffixed_and_plain_names():
     assert field(m, "explicit_mag", "fl") == 5
     assert field(m, "drive_quad", "fl") == 7
     assert field(m, "explicit_imu", "fl") is None
+
+
+def test_frame_has_data_startup_guard():
+    from mobility_hw.elec_protocol import frame_has_data
+    assert not frame_has_data(0, 0, 0, 0)            # mobility_can before any MCU frame
+    assert not frame_has_data(None, None, None, 0)
+    assert frame_has_data(0, 0, 0, -1)               # any non-zero field counts
+    assert frame_has_data(17, 0, 0, 0)
+    assert not frame_has_data()

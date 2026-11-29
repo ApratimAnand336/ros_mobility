@@ -62,6 +62,13 @@ def field(msg, base, suffix):
     return None
 
 
+def frame_has_data(*values):
+    """True if any raw field is non-zero. mobility_can starts its value arrays at 0 and
+    publishes them from startup, so an all-zero MobilityData before the first real one
+    means "no CAN frame from this wheel yet" (can_adapter startup_guard, Q24)."""
+    return any(v is not None and int(v) != 0 for v in values)
+
+
 def counts_to_rad(counts, counts_per_rev, offset_counts=0.0):
     """Absolute or relative angle counts -> rad, wrapped to [-pi, pi)."""
     import math

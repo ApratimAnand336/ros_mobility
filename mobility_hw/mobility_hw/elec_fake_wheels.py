@@ -10,7 +10,12 @@ without a rover:
      -> /sensor_check_{fl,..} [1, 1]
 
 It deliberately models what the real chain hands us: quantised counts, no timestamps,
-values re-sent at a fixed rate. Run it with
+values re-sent at a fixed rate, and all-zero values for the first boot_delay seconds
+(mobility_can publishes its zero-initialised arrays before any MCU frame arrives; this
+exercises can_adapter's startup_guard). After that, the drive counter starts at
+initial_drive_count (default 1000) so the first real frame is non-zero, as a real wheel's
+absolute steering angle usually makes it; the motion itself is unchanged (speed is
+differenced). initial_steer (rad, default 0) can offset the steering as well. Run it with
   ros2 launch mobility_bringup mobility.launch.py domain:=real fake_wheels:=true
 """
 import math
@@ -42,6 +47,12 @@ class FakeWheels(Node):
         self.steer = {w: JointPlant(STEER_DEFAULT, PlantParams(0.05, 2.0, 3.0, -lim, lim))
                       for w in WHEELS}
         self.drive = {w: JointPlant(DRIVE_DEFAULT, PlantParams(0.3, 0.5, 2.0)) for w in WHEELS}
+        init = float(p("initial_steer", 0.0))         # rad, every wheel
+        self.count0 = int(p("initial_drive_count", 1000))
+        for w in WHEELS:
+            self.steer[w].pos = init
+        self.boot_delay = float(p("boot_delay", 1.0))  # s of all-zero messages first
+        self.t_start = None
         self.u = {w: (0.0, 0.0) for w in WHEELS}     # (steer, drive)
         self.dt = 1.0 / float(p("sim_rate", 200.0))
         self.msgs = {w: getattr(cim, f"MobilityData{w.upper()}") for w in WHEELS}
@@ -71,12 +82,20 @@ class FakeWheels(Node):
                 self.drive[w].step(self.u[w][1], h)
 
     def publish(self):
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if self.t_start is None:
+            self.t_start = now
+        booting = now - self.t_start < self.boot_delay
         for w in WHEELS:
+            if booting:                      # like mobility_can before any MCU frame
+                self.pubs[w].publish(self.msgs[w]())
+                self.sc[w].publish(Int8MultiArray(data=[1, 1]))
+                continue
             s, d = self.steer[w], self.drive[w]
             msg = self.msgs[w]()
             mag = int(round(s.pos * self.mag_cpr / (2 * math.pi) + self.mag_off[w])) % int(self.mag_cpr)
             quad = int(round(s.pos * self.quad_cpr / (2 * math.pi)))
-            count = int(math.floor(d.pos * self.ticks / (2 * math.pi)))
+            count = int(math.floor(d.pos * self.ticks / (2 * math.pi))) + self.count0
             count = (count + 32768) % 65536 - 32768          # mobility_can: signed int16
             setattr(msg, f"explicit_mag_{w}", mag)
             setattr(msg, f"explicit_quad_{w}", quad)

@@ -20,7 +20,8 @@ domain. Only one thin adapter node and one YAML file change per domain.
             ▼
    wheel_controller (8 PIDs) ──► /mobility/effort_cmd   (u ∈ [-1,1] per joint)
             ▲                            │
- /mobility/joint_states (SI, REP-103)    ▼
+ /mobility/wheel_feedback (mobility_msgs/WheelFeedback; SI, REP-103;
+                    + /mobility/joint_states JointState mirror)   ▼
    ──────────── adapter: the ONLY per-domain node ───────────────────────────────
    mock    : built-in DC motor + inertia plant (no simulator; CI and quick checks)
    gazebo  : /joint_states → canonical;  u → motor model → N·m → *_pid_controller
@@ -35,6 +36,7 @@ domain. Only one thin adapter node and one YAML file change per domain.
 
 ```
 ros_mobility/
+├── mobility_msgs/        WheelFeedback / WheelModuleState (docs/WHEEL_FEEDBACK.md)
 ├── mobility_core/        pure Python, no ROS; unit-tested math
 │   └── mobility_core/    kinematics.py (swerve IK + least-squares FK), pid.py, controller.py
 │                         (the 8 loops), motor_model.py, slew.py, geometry.py
@@ -48,7 +50,7 @@ ros_mobility/
 ├── mobility_bringup/
 │   ├── launch/mobility.launch.py     the one launch file for every domain
 │   ├── config/                       geometry, common, mock, gazebo, unity, real (.yaml)
-│   └── docs/                         ELEC_INTERFACE.md, UNITY_BRIDGE.md
+│   └── docs/                         ELEC_INTERFACE.md, UNITY_BRIDGE.md, WHEEL_FEEDBACK.md, PID_AUTOTUNING.md
 ├── unity/                reference copy of the Unity-side files (source of truth: ~/ROS_unity)
 │   ├── Assets/Scripts/CoupledDiff/MobilityBridge.cs
 │   ├── RoverDriveController.additions.patch
@@ -96,11 +98,14 @@ IMU). This stack's `wheel_odometry` is off by default; it only runs for `demo:=t
 cd ~/ros_mobility
 source /opt/ros/jazzy/setup.zsh
 colcon build --symlink-install && source install/setup.zsh
-colcon test && colcon test-result --verbose    # 36 unit tests
+colcon test && colcon test-result --verbose    # 111 tests (2026-11-29)
 ```
 
+`mobility_msgs` is an ament_cmake message package, so the build needs
+`rosidl_default_generators` (part of every ROS 2 Jazzy install) and a C compiler.
+
 ### Option B: inside another colcon workspace
-Clone this repo into the workspace's `src/` and build as usual. The four packages have no
+Clone this repo into the workspace's `src/` and build as usual. The five packages have no
 build-time dependency on the other repos.
 
 ---
@@ -209,7 +214,11 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
 - **Controller output is u = 0** when the controller is disarmed or e-stopped, when **any
   one** of the 8 joints' feedback is stale (0.2 s), or when setpoints are stale.
 - **Dead feedback source:** the adapter stops publishing any joint whose source (EKF,
-  Gazebo, Unity) has been silent for `source_timeout` (0.15 s).
+  Gazebo, Unity) has been silent for `source_timeout` (0.15 s). On the rover this cannot
+  catch a dead wheel MCU, because `mobility_can` keeps republishing its last values (Q20,
+  Q24): see the pre-test checklist in `docs/ELEC_INTERFACE.md`.
+- **Startup guard (real):** `can_adapter` ignores a wheel until its first non-zero encoder
+  message, because `mobility_can` publishes zeros before any MCU has answered.
 - **Adapter watchdog:** each adapter sends zero 0.25 s after the last `effort_cmd`.
 - **Shutdown:** every node sends zero on Ctrl-C (CAN: 3 zero frames).
 - **Arming:** the real rover starts disarmed (`/mobility/arm`). Sim domains arm automatically.

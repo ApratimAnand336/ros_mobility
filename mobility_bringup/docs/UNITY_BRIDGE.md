@@ -237,3 +237,11 @@ rover. Gains tuned before 2026-11-28 with `kf` > 0 in effort mode should be re-t
 
 **Testing it:** `tools/run_lockstep_test.sh <tag>` (env `FPS`, `LAUNCH`, `WORK`) or
 `tools/run_lockstep_batch.sh`; delete `$WORK/project` afterwards (disk).
+
+## IMU and ground truth (`RoverImu.cs`, 2026-12-02)
+
+`RoverImu.cs` auto-attaches next to MobilityBridge and publishes `/imu/data` (Gazebo's IMU:
+`imu_link`, 100 Hz, centred 0.52 m above the ground) and ground truth `/odom`, stamped with
+`MobilityBridge.PhysicsTimeNow`. With `team_ekf.launch.py` the team's `rover_ekf` runs on
+Unity unchanged. Details and results: [TEAM_EKF.md](TEAM_EKF.md).
+

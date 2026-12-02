@@ -50,7 +50,8 @@ ros_mobility/
 ├── mobility_bringup/
 │   ├── launch/mobility.launch.py     the one launch file for every domain
 │   ├── config/                       geometry, common, mock, gazebo, unity, real (.yaml)
-│   └── docs/                         ELEC_INTERFACE.md, UNITY_BRIDGE.md, WHEEL_FEEDBACK.md, PID_AUTOTUNING.md
+│   └── docs/                         ELEC_INTERFACE.md, UNITY_BRIDGE.md, WHEEL_FEEDBACK.md, PID_AUTOTUNING.md,
+│                                     TEAM_EKF.md
 ├── unity/                reference copy of the Unity-side files (source of truth: ~/ROS_unity)
 │   ├── Assets/Scripts/CoupledDiff/MobilityBridge.cs
 │   ├── RoverDriveController.additions.patch
@@ -133,6 +134,10 @@ ros2 launch mobility_bringup mobility.launch.py domain:=real input:=joy
 # bench test, no rover: fake wheel MCUs + mobility_can
 ros2 launch mobility_bringup mobility.launch.py domain:=real fake_wheels:=true input:=keyboard
 ros2 service call /mobility/arm std_srvs/srv/SetBool "{data: true}"   # the real rover starts disarmed
+
+# The team's localisation EKF (rover_ekf) on Unity, beside a lockstep run (docs/TEAM_EKF.md).
+# Source the team workspace AFTER ~/ROS_unity/ros_ws (that one has a dummy rover_ekf).
+ros2 launch mobility_bringup team_ekf.launch.py
 ```
 
 ### Launch arguments
@@ -272,3 +277,7 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
 - [mobility_bringup/docs/ELEC_INTERFACE.md](mobility_bringup/docs/ELEC_INTERFACE.md): how
   the real rover connects to the elec subdivision's CAN nodes, the message types, and
   the bench test.
+- [mobility_bringup/docs/TEAM_EKF.md](mobility_bringup/docs/TEAM_EKF.md): the team's
+  localisation EKF, its sensors in Gazebo, the Unity IMU, and running the EKF on Unity.
+- [CHANGES_TEAM_EKF.md](CHANGES_TEAM_EKF.md): change note for the 2026-12-02 IMU/EKF work
+  (files, reasons, advised changes in the team repo and ROS_unity, commit messages).

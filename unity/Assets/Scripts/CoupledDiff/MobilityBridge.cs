@@ -698,6 +698,22 @@ public class MobilityBridge : MonoBehaviour
     // -------------------------------------------------------------------- feedback
 
     /// <summary>
+    /// Physics time of the rover's current state, s: the clock every MobilityBridge stamp
+    /// uses (Unity physics time since start; in lockstep this is ROS /clock). Other sensors
+    /// on the rover (RoverImu) stamp with it so all Unity data shares one timeline. Never NaN:
+    /// until lockstep has switched physics to script mode it is the fixed-step clock.
+    /// </summary>
+    public double PhysicsTimeNow =>
+        active == Active.Lockstep && isScript ? simTime : Time.fixedTimeAsDouble + clockOffset;
+
+    public static RosMessageTypes.BuiltinInterfaces.TimeMsg ToTimeMsg(double t) =>
+        new RosMessageTypes.BuiltinInterfaces.TimeMsg
+        {
+            sec = (int)System.Math.Floor(t),
+            nanosec = (uint)System.Math.Min(999999999.0, (t - System.Math.Floor(t)) * 1e9)
+        };
+
+    /// <summary>
     /// Header stamped with the physics time of this step (Time.fixedTimeAsDouble, seconds
     /// since Unity started). ROS-TCP delivers messages once per rendered frame, in bursts of
     /// several physics steps; the stamp lets ROS (the autotuner) rebuild the true timeline.

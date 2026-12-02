@@ -1,0 +1,16 @@
+# Kinematics file for the team's rover_ekf wheel chain (steer_wheel_splitter,
+# wheel_body_velocity) when it reads OUR canonical feedback (/mobility/joint_states)
+# instead of Gazebo's raw /joint_states. Same layout as
+# rover_gazebo/config/rover_kinematics.yaml; launch: team_ekf.launch.py.
+#
+# Our joints are already in body convention (steer + = wheel points left, drive + = rolls
+# the rover forward, rad and rad/s), so every sign is +1. Wheel stations = the Gazebo
+# values (same CAD), identical to config/geometry.yaml wheel_x / wheel_y.
+rover:
+  geometry:
+    wheel_radius: 0.149850
+  wheels:
+    FL: {steer_joint: fl_steer, drive_joint: fl_drive, x: 0.372365, y: 0.218000, steer_sign: 1.0, drive_sign: 1.0}
+    FR: {steer_joint: fr_steer, drive_joint: fr_drive, x: 0.372365, y: -0.218000, steer_sign: 1.0, drive_sign: 1.0}
+    BL: {steer_joint: bl_steer, drive_joint: bl_drive, x: -0.372365, y: 0.218000, steer_sign: 1.0, drive_sign: 1.0}
+    BR: {steer_joint: br_steer, drive_joint: br_drive, x: -0.371204, y: -0.218000, steer_sign: 1.0, drive_sign: 1.0}

@@ -239,3 +239,10 @@ Randomness (jitter, drops, noise) is seeded and keyed to sim time, so it repeats
   with either copy. `unity/sync_from_unity.sh` therefore copies `MobilityPid.cs` only with
   `SYNC_PID=1`.
 
+## IMU and ground truth (`RoverImu.cs`, 2026-12-02)
+
+`RoverImu.cs` auto-attaches next to MobilityBridge and publishes `/imu/data` (Gazebo's IMU:
+`imu_link`, 100 Hz, centred 0.52 m above the ground) and ground truth `/odom`, stamped with
+`MobilityBridge.PhysicsTimeNow`. With `team_ekf.launch.py` the team's `rover_ekf` runs on
+Unity unchanged. Details and results: [TEAM_EKF.md](TEAM_EKF.md).
+

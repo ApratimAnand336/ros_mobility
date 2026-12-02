@@ -5,7 +5,7 @@ set -e
 SRC=${1:-$HOME/ROS_unity/unity}
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$HERE/Assets/Scripts/CoupledDiff" "$HERE/Tools/MobilityBridgeTest"
-cp "$SRC/Assets/Scripts/CoupledDiff/MobilityBridge.cs" "$HERE/Assets/Scripts/CoupledDiff/"
+cp "$SRC/Assets/Scripts/CoupledDiff/"{MobilityBridge.cs,RoverImu.cs,RoverImu.cs.meta} "$HERE/Assets/Scripts/CoupledDiff/"
 # MobilityPid.cs must match this branch's mobility_core/pid.py (unity/parity). The Unity
 # project may hold branch pid_auto's extended version (2-DOF, friction feedforward, Smith
 # predictor; all off by default), so on main it is copied only on request: SYNC_PID=1.

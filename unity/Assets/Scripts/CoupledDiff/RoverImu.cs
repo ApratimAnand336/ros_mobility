@@ -20,6 +20,10 @@ using UnityEngine;
 ///              OdometryPublisher: odom = the start position and heading, gravity-levelled,
 ///              so roll and pitch are absolute and x/y/yaw are relative to the start. A
 ///              reference to judge the EKF against; the EKF does not fuse it.
+///   /unity/base_pose  geometry_msgs/PoseStamped, ground truth of base_footprint in Unity's
+///              world (frame unity_world, ROS axes: x = Unity z, y = -Unity x, z = Unity y),
+///              same rate. The raw truth the ROS-side GPS simulator (ros_mobility gps_sim)
+///              turns into /gps/fix; datum, north, antenna and noise live in its gps.yaml.
 ///
 /// Everything is converted to ROS conventions here (right-handed, x forward, y left,
 /// z up). Rover axes come from RoverDriveController (worked out from the wheel positions),
@@ -61,6 +65,11 @@ public class RoverImu : MonoBehaviour
              "(Gazebo base_joint: 0.7225 m).")]
     public float footprintBelowChassis = 0.7225f;
 
+    [Header("World pose truth for the ROS-side GPS simulator (gps_sim)")]
+    public bool publishWorldPose = true;
+    public string worldPoseTopic = "/unity/base_pose";
+    public string worldFrame = "unity_world";
+
     ROSConnection ros;
     RoverDriveController rc;
     MobilityBridge bridge;
@@ -89,6 +98,7 @@ public class RoverImu : MonoBehaviour
         ros = ROSConnection.GetOrCreateInstance();
         if (publishImu) ros.RegisterPublisher<ImuMsg>(imuTopic);
         if (publishGroundTruth) ros.RegisterPublisher<OdometryMsg>(groundTruthTopic);
+        if (publishWorldPose) ros.RegisterPublisher<PoseStampedMsg>(worldPoseTopic);
         rng = new System.Random(seed);
         for (int i = 0; i < 3; i++)
         {
@@ -97,7 +107,8 @@ public class RoverImu : MonoBehaviour
         }
         Debug.Log($"[RoverImu] {(publishImu ? imuTopic : "imu off")} ({imuFrame}, {rateHz:F0} Hz, " +
                   $"mount {mountFLU} m FLU from the chassis origin, noise {(addNoise ? "on" : "off")})" +
-                  (publishGroundTruth ? $", ground truth on {groundTruthTopic}" : ""));
+                  (publishGroundTruth ? $", ground truth on {groundTruthTopic}" : "") +
+                  (publishWorldPose ? $", world pose on {worldPoseTopic}" : ""));
     }
 
     // Unity calls this before each automatic physics step; in lockstep MobilityBridge calls
@@ -170,9 +181,18 @@ public class RoverImu : MonoBehaviour
         prevImuVel = imuVel;
         prevSampleT = t;
 
+        Vector3 foot = origin - z * footprintBelowChassis;
+        if (publishWorldPose)
+        {
+            double[] pw = Ros(foot);
+            ros.Publish(worldPoseTopic, new PoseStampedMsg
+            {
+                header = new HeaderMsg { frame_id = worldFrame, stamp = stamp },
+                pose = new PoseMsg { position = new PointMsg(pw[0], pw[1], pw[2]), orientation = Quat(r) },
+            });
+        }
         if (publishGroundTruth)
         {
-            Vector3 foot = origin - z * footprintBelowChassis;
             double[] p = Ros(foot);
             if (!haveStart)
             {

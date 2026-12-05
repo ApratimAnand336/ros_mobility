@@ -94,8 +94,22 @@ class PID:
         self.sp_buf = None
         self.sp_corr = 0.0           # last y_fb - measurement
 
-    def update(self, setpoint, measurement, dt, measured_rate=None, setpoint_rate=0.0):
+    def update(self, setpoint, measurement, dt, measured_rate=None, setpoint_rate=0.0,
+               u_add=0.0, u_lim=None):
+        """u_add: an extra duty added before the output clamp (disturbance feedforward from
+        outside, e.g. the slope term in mobility_core.dynamic). It counts for saturation and
+        anti-windup like the PID's own terms. 0 (the default) = the classic arithmetic.
+        u_lim: optional (lo, hi) duty window, intersected with +/-out_limit, e.g. a motor
+        current limit (mobility_core.dynamic.stall). The clamp, the saturated flag and the
+        anti-windup all use it, so the integrator does not wind up against it. None (the
+        default) = the classic arithmetic."""
         g = self.g
+        lo, hi = -g.out_limit, g.out_limit
+        if u_lim is not None:
+            lo = max(lo, min(0.0, float(u_lim[0])))
+            hi = min(hi, max(0.0, float(u_lim[1])))
+        if not math.isfinite(u_add):
+            u_add = 0.0
         if dt <= 0.0 or not (math.isfinite(setpoint) and math.isfinite(measurement)):
             return self.output
         ref = setpoint
@@ -130,7 +144,7 @@ class PID:
             self.d_state = d_raw
 
         sign = 0.0 if abs(setpoint) < g.zero_setpoint_eps else math.copysign(1.0, setpoint)
-        ff = g.kv * setpoint + g.ks * sign + g.kr * setpoint_rate
+        ff = g.kv * setpoint + g.ks * sign + g.kr * setpoint_rate + u_add
         if g.kf > 0.0:
             ff += self._fc(g, e)
         p = g.kp * e
@@ -141,13 +155,13 @@ class PID:
             i_lim = g.hold_i_limit
         candidate = clamp(self.integral + g.ki * e * dt, -g.i_limit, g.i_limit)
         u_try = ff + p + candidate + self.d_state
-        if abs(u_try) < g.out_limit or u_try * e < 0.0:
+        if lo < u_try < hi or u_try * e < 0.0:
             self.integral = candidate
         self.integral = clamp(self.integral, -i_lim, i_lim)
 
         u_raw = ff + p + self.integral + self.d_state
-        u = clamp(u_raw, -g.out_limit, g.out_limit)
-        self.saturated = abs(u_raw) >= g.out_limit
+        u = clamp(u_raw, lo, hi)
+        self.saturated = u_raw >= hi or u_raw <= lo
         if g.slew_rate > 0.0:
             step = g.slew_rate * dt
             u = clamp(u, self.output - step, self.output + step)

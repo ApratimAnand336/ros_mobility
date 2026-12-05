@@ -28,5 +28,6 @@ setup(
         "wheel_odometry = mobility_ros.wheel_odometry_node:main",
         "scripted_drive = mobility_ros.scripted_drive:main",
         "autotune = mobility_ros.autotune_node:main",
+        "gps_sim = mobility_ros.gps_sim:main",
     ]},
 )

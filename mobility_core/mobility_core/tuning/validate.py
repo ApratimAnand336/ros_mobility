@@ -101,7 +101,7 @@ def peak_sensitivity(model: Model, g: PIDGains, n=3000):
 
 # -- nonlinear closed-loop simulation ------------------------------------------
 def simulate_closed_loop(model: Model, g: PIDGains, sp, sp_rate=None, noise_std=0.0,
-                         seed=0, stiction=True, i0=0.0):
+                         seed=0, stiction=True, i0=0.0, observer=None, load=None):
     """Real PID class against the identified model. -> (y, u) arrays.
 
     stiction: the identified friction acts as Coulomb friction with sticking, like a real
@@ -112,11 +112,21 @@ def simulate_closed_loop(model: Model, g: PIDGains, sp, sp_rate=None, noise_std=
 
     i0: initial integrator state (duty). A parked joint held by stiction keeps whatever
     integral it has, up to about the friction, without moving: the next move starts with
-    that kick. Passing +/- friction checks that worst case."""
+    that kick. Passing +/- friction checks that worst case.
+
+    observer: optional ESOAddConfig (mobility_core.dynamic.eso): the ESO add-on runs beside
+    the PID exactly as in WheelController (corrected with the measurement and last step's
+    duty, its output added inside the PID before the clamp).
+    load: optional array, an external load per sample in duty units (acts like -u)."""
     sp = np.asarray(sp, float)
     sp_rate = np.zeros_like(sp) if sp_rate is None else np.asarray(sp_rate, float)
     pid = PID(dataclasses.replace(g, angular=False))
     pid.integral = max(-g.i_limit, min(g.i_limit, i0))
+    obs = None
+    if observer is not None:
+        from ..dynamic.eso import DisturbanceObserver
+        obs = DisturbanceObserver(dataclasses.replace(observer, angular=False))
+    u_last = 0.0
     rng = np.random.default_rng(seed)
     a, d, K, Ts = model.a, model.delay_steps, model.K, model.Ts
     fric, eps = model.friction, model.friction_eps
@@ -129,10 +139,15 @@ def simulate_closed_loop(model: Model, g: PIDGains, sp, sp_rate=None, noise_std=
         y = (pos if model.kind == "integrating" else w)
         ym = y + (rng.normal(0.0, noise_std) if noise_std else 0.0)
         rate = w if model.kind == "integrating" else None
-        u = pid.update(sp[k], ym, Ts, measured_rate=rate, setpoint_rate=sp_rate[k])
+        ua = obs.update(ym, u_last, Ts, freeze=obs.in_hold(sp[k] - ym, sp_rate[k])) \
+            if obs is not None else 0.0
+        u = pid.update(sp[k], ym, Ts, measured_rate=rate, setpoint_rate=sp_rate[k], u_add=ua)
+        u_last = u
         ys[k], us[k] = y, u
         ubuf.append(u)
         u_del = ubuf.pop(0)
+        if load is not None:
+            u_del -= load[k]
         if stiction and fric > 0.0:
             if w == 0.0:
                 if abs(u_del) <= fric:
@@ -179,7 +194,7 @@ def move_metrics(sp, y, u, Ts, target, move_start, move_end, band_rel=0.05, band
 
 
 def verify_on_model(model: Model, g: PIDGains, amp, hold, rate=math.inf, noise_std=0.0,
-                    band_abs=0.0, residual_integral=True):
+                    band_abs=0.0, residual_integral=True, observer=None):
     """Simulate the verification move (0 -> amp -> 0) on the model; metrics of the out move.
 
     residual_integral: also start from a parked integrator of +friction and -friction
@@ -194,7 +209,7 @@ def verify_on_model(model: Model, g: PIDGains, amp, hold, rate=math.inf, noise_s
         starts += [f, -f]
     worst = None
     for start in starts:
-        y, u = simulate_closed_loop(model, g, sp, rt, noise_std, i0=start)
+        y, u = simulate_closed_loop(model, g, sp, rt, noise_std, i0=start, observer=observer)
         m = move_metrics(sp, y, u, model.Ts, amp, i0, i1, band_abs=band_abs,
                          out_limit=g.out_limit)
         m["y"], m["u"], m["sp"], m["i0"] = y, u, sp, start
@@ -225,10 +240,23 @@ def hold_jitter(y, Ts, skip=1.0):
     return float(np.sum(np.abs(np.diff(y))) - abs(y[-1] - y[0]))
 
 
-def hold_on_model(model: Model, g: PIDGains, amp, rate=math.inf, hold=5.0):
+def hold_on_model(model: Model, g: PIDGains, amp, rate=math.inf, hold=5.0, observer=None):
     """Move to amp, then stay parked for `hold` s. -> back-and-forth jitter (y units)."""
     from .excitation import program
     sp, rt = program([(0.0, 0.5), (amp, hold, rate)], model.Ts)
-    y, _ = simulate_closed_loop(model, g, sp, rt)
+    y, _ = simulate_closed_loop(model, g, sp, rt, observer=observer)
     i = int(np.argmax(np.isclose(sp, amp)))
     return hold_jitter(y[i:], model.Ts)
+
+
+def load_on_model(model: Model, g: PIDGains, amp, rate=math.inf, load=0.15, observer=None):
+    """Park at amp, then a load step of `load` duty for 3 s and its release.
+    -> (peak |error|, IAE) from the step on."""
+    from .excitation import program
+    sp, rt = program([(0.0, 0.5), (amp, 6.0, rate)], model.Ts)
+    i = int(np.argmax(np.isclose(sp, amp))) + int(1.5 / model.Ts)
+    ld = np.zeros(len(sp))
+    ld[i:i + int(3.0 / model.Ts)] = load
+    y, _ = simulate_closed_loop(model, g, sp, rt, observer=observer, load=ld)
+    e = np.abs(np.asarray(sp)[i:] - y[i:])
+    return float(e.max()), float(e.sum() * model.Ts)

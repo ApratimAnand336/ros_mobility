@@ -16,7 +16,7 @@ no injected wheel noise. One `robot_localization/ekf_node` (`ekf_filter_node`), 
 | `/wheel_{fl,fr,rl,rr}/odom_relayed` (odom0-3) | `nav_msgs/Odometry` | one wheel's steer angle + drive rate: vx = r·ω·cos θ, vy = r·ω·sin θ, vz = 0 | vx, vy, vz | 4 |
 | `/wheel_odom/body` (odom4) | `nav_msgs/Odometry` | least-squares rigid-body fit over the 4 wheels | yaw rate only | derived |
 | `/imu_relay` (imu0) | `sensor_msgs/Imu` | `/imu/data` with covariances overwritten | roll, pitch, roll rate, pitch rate, yaw rate. Not yaw (no magnetometer), not acceleration | 1 IMU |
-| `/odometry/gps` (odom5, `use_gps:=true`) | `nav_msgs/Odometry` | `/gps/fix` (`NavSatFix`) through navsat_transform | x, y | none yet: nothing publishes `/gps/fix` |
+| `/odometry/gps` (odom5, `use_gps:=true`) | `nav_msgs/Odometry` | `/gps/fix` (`NavSatFix`) through navsat_transform | x, y | 1 receiver: none in Gazebo; Unity: `gps_sim` (section 5) |
 
 **Physical sensors: 8 joint encoders (4 steer angles, 4 drive rates) + 1 IMU.** GPS is
 wired but has no source. Gazebo's ground-truth `/odom`, the 3D lidar and the RGBD camera
@@ -142,3 +142,74 @@ Findings about the team's EKF (same in both simulators, not caused by Unity):
   EKF chain running, our Gazebo demo was off in every segment (FAIL on crab_right 3.2°,
   explicit_aim 4.6°); the same run without it passed (worst 1.9°). Throttle the
   joint_state_broadcaster (e.g. 100 Hz) or the splitter's input.
+
+## 5. GPS (added 2026-12-03)
+
+### What it is and how it reaches the EKF
+A GNSS receiver reports where its **antenna** is on Earth: `sensor_msgs/NavSatFix` on
+`/gps/fix` (latitude, longitude, altitude, a fix status, a position covariance in m²),
+typically 5–10 Hz. No heading, no velocity. The team's chain (unchanged, `rover_ekf`):
+```
+/gps/fix + /imu_relay (heading) + /odometry/filtered -> navsat_transform_node -> /odometry/gps -> EKF odom5 (x, y)
+```
+navsat_transform anchors the first fix to the EKF's pose at that moment and uses the IMU's
+yaw to know where east is, then turns every fix into x, y in the EKF's `odom` frame,
+corrected for the antenna offset (TF `base_footprint -> gps_link`).
+
+### The sim world has no north: we declare it, in `config/gps.yaml`
+| Key | Used by | Meaning |
+|---|---|---|
+| `world.datum` | sim | lat/lon/alt of Unity's origin. Placeholder: MDRS, Utah |
+| `world.unity_north_axis` | sim | which Unity axis is north. `+z` -> east = Unity `+x` (Scene top view read as a map) |
+| `heading.yaw_offset` | both | navsat_transform: `yaw_enu = yaw_offset + yaw_imu`. `auto` = derived from the north axis (`+z` -> +π/2). Real rover: the number for its IMU/INS |
+| `heading.magnetic_declination` | both | 0 in sim; site value if the real IMU references magnetic north |
+| `antenna.xyz`, `frame_id` | both | antenna in `base_footprint`. Placeholder (−0.30, 0, 1.00) m: back, on a mast. Measure it |
+| `mode`, `modes` | sim | receiver model: `rtk` (~1.4 cm, 10 Hz), `standard` (~1.5 m per axis, slow wander, 5 Hz), `perfect` (no error, pipeline check) |
+
+Unity's IMU yaw is measured in Unity's world axes, so "north = Unity +z" plus `yaw_offset
+auto` is self-consistent. On the real rover the same file holds the real antenna position
+and the real IMU's yaw offset; `world` and `modes` are then unused.
+
+### Pieces
+- Unity `RoverImu.cs` also publishes `/unity/base_pose` (`PoseStamped`, base_footprint
+  ground truth in Unity's world, ROS axes, 100 Hz physics time). Raw truth only: no datum,
+  no noise in C#, so everything adjustable stays in the YAML.
+- `mobility_ros/gps_sim` (the simulated receiver): antenna position from that pose, ENU
+  from the north axis, error = white noise + a Gauss-Markov wander (seeded), WGS84
+  lat/lon around the datum (`mobility_core/gnss.py`), NavSatFix with the matching
+  covariance and status (2 = RTK/GBAS fix, 0 = plain fix). Stamped with the pose's stamp.
+- `team_ekf.launch.py use_gps:=true`: adds the team's `ekf_rover_gazebo_gps.yaml`, runs
+  navsat_transform with the team's `navsat_transform.yaml` plus our `yaw_offset` and
+  declination, publishes the antenna TF, and starts `gps_sim` (`gps_source:=none` on the
+  real rover, where the receiver driver publishes `/gps/fix`).
+
+```bash
+ros2 launch mobility_bringup team_ekf.launch.py use_gps:=true                    # mode from gps.yaml (rtk)
+ros2 launch mobility_bringup team_ekf.launch.py use_gps:=true gps_mode:=standard # plain GPS
+ros2 launch mobility_bringup team_ekf.launch.py use_gps:=true gps_source:=none   # real receiver
+```
+
+### Results (Unity lockstep 30 fps, demo drive ~11 m, 1 run each; logs `log/team_ekf_tests/gps_*`)
+| | no GPS (section 4) | `perfect` | `rtk` | `standard` |
+|---|---|---|---|---|
+| `/gps/fix` | – | 10.0 Hz | 10.0 Hz, σ 1.4 cm | 5.0 Hz, σ 1.53 m |
+| `/odometry/gps` minus truth, RMS | – | 0.015 m | 0.027 m | 2.82 m |
+| GPS track rotation vs truth | – | +0.01° | −0.16° | (meaningless at this noise) |
+| EKF position error, RMS over the run | – | 0.015 m | 0.026 m | 2.29 m |
+| EKF final position error | 0.25–0.45 m | 0.018 m | 0.015 m | 3.26 m |
+| EKF final yaw error | −6.4 to −7.3° | −2.5° | −2.2° | −9.3° |
+
+- `perfect` proves the pipeline: datum, north, yaw_offset (+90°), antenna lever arm and
+  timing are right (track rotation 0.01°, residual 1.5 cm = 10 Hz sampling vs motion).
+- **RTK is clearly usable**: position held to a few cm for the whole run, and it also
+  pulls the yaw drift down (about −2° instead of −7°) because a position fix constrains
+  the heading over time.
+- **Plain GPS is worse than no GPS at this scale**: its 1–3 m error is larger than the
+  wheel+IMU drift over 10 m (0.3–0.4 m), and the EKF follows it. It only helps on long
+  traverses, where dead reckoning drifts several metres (2–4 % → 20–40 m per km). It is
+  never good enough for metre-level tasks.
+- The `standard` run's demo FAIL was `explicit_aim`, the known flaky segment of our own
+  scripted test (about 2 in 20 runs, both branches, with or without the EKF); the demo
+  does not read the EKF.
+- The plain-GPS model is simple (no multipath jumps, no outages, no RTK float/fix
+  switching). Not modelled: receiver latency (~50–100 ms on real hardware).

@@ -42,6 +42,8 @@ from std_msgs.msg import Bool, String
 from mobility_core import PIDGains
 from mobility_core.tuning import pipeline, sysid, validate
 
+from mobility_core.dynamic import k_slope_from_fit
+
 from . import common as C
 
 TUNED_FIELDS = ("kp", "ki", "kd", "kv", "ks", "kr", "ref_delay", "ref_tau", "kf", "kf_band",
@@ -97,6 +99,8 @@ class AutotuneNode(Node):
         # the same move: a plant that is rough by itself (Unity's faceted wheel hulls, real
         # terrain) would otherwise fail any gains.
         self.verify_baseline = bool(p("verify_baseline", True))
+        # Steering ESO add-on gate on the fitted models: report only (never applied).
+        self._p_eso_gate = bool(p("eso_gate", True))
         self.baseline = {}                 # joint -> metrics of the move with the old gains
         self.baseline_queue = []
         self.domain = str(p("domain", "unknown"))
@@ -539,6 +543,15 @@ class AutotuneNode(Node):
         r = pipeline.tune_loop("drive (common mode)", "fopdt", u_mean, y_mean,
                                self.gains0[joints[0]], cfg, sigma)
         r.metrics["wheel_duty_spread"] = fight
+        if r.model is not None:
+            # Rough slope-feedforward gain from the same common-mode fit (on the ground the
+            # fit includes the rover's mass): k_slope = g / (r * K / tau). docs/DYNAMIC_PID.md
+            k, why = k_slope_from_fit(r.model.K, r.model.tau, self.geo.wheel_radius, r.model.Ts)
+            self.k_slope_fit = (k, why)
+            if k is not None:
+                r.metrics["k_slope_from_fit"] = k
+                self.status(f"slope feedforward: k_slope ~ {k:.3f} from this fit ({why}); "
+                            "valid only if the wheels carried the rover during the test")
         if fight > 0.05:
             self.status(f"drive wheels fight each other: duty spread up to {fight:.2f} around"
                         " the mean while turning together (independent integrators on a "
@@ -831,8 +844,49 @@ class AutotuneNode(Node):
         self.exit_code = code
         raise SystemExit(code)
 
+    def eso_suggestion(self):
+        """Steering ESO add-on (docs/DYNAMIC_PID.md section 7d): run pipeline.eso_gate on
+        each steer joint's accepted model and gains. Report only: nothing is applied. One
+        shared setting (eso.steer.* is shared) is suggested only if every steer joint
+        passes: median b0 and tau, the slowest observer, the smallest hold cap."""
+        if "steer" not in self.settings or not bool(self._p_eso_gate):
+            return None
+        cfg = self.settings["steer"][0]
+        per, why = {}, []
+        for j in self.kind_joints["steer"]:
+            r = self.results.get(j)
+            if r is None or not r.accepted or r.model is None:
+                why.append(f"{j}: no accepted PID")
+                continue
+            try:
+                gte = pipeline.eso_gate(r.model, r.gains, cfg)
+            except Exception as e:          # a report must never crash the tuner
+                why.append(f"{j}: gate error {e}")
+                continue
+            per[j] = {k: gte[k] for k in ("accepted", "wo", "b0", "tau", "hold_band",
+                                          "hold_cap", "ki_scale", "reasons")}
+            per[j]["metrics"] = gte["metrics"]
+            if not gte["accepted"]:
+                why.append(f"{j}: " + "; ".join(gte["reasons"][:2]))
+        out = dict(joints=per, suggested=None, why_not=why)
+        if per and not why and len(per) == len(self.kind_joints["steer"]):
+            v = list(per.values())
+            out["suggested"] = dict(
+                b0=float(np.median([x["b0"] for x in v])),
+                tau=float(np.median([x["tau"] for x in v])),
+                wo=float(min(x["wo"] for x in v)),
+                hold_band=float(min(x["hold_band"] for x in v)),
+                hold_cap=float(min(x["hold_cap"] for x in v)),
+                ki_scale=float(v[0]["ki_scale"]))
+            self.status("steering ESO add-on passes its gate on all steer joints: "
+                        f"{out['suggested']} (report only, not applied)")
+        elif per:
+            self.status("steering ESO add-on not suggested: " + " | ".join(why))
+        return out
+
     def write_outputs(self, summary):
         os.makedirs(self.output_dir, exist_ok=True)
+        eso = self.eso_suggestion()
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         base = os.path.join(self.output_dir, f"autotune_{self.domain}_{stamp}")
         rep = dict(summary=summary, domain=self.domain, time=stamp,
@@ -843,7 +897,9 @@ class AutotuneNode(Node):
                                  for j, g in (self.gains0 or {}).items()},
                    gains_active={j: {f: getattr(g, f) for f in TUNED_FIELDS}
                                  for j, g in self.applied.items()},
-                   joints={j: r.to_dict() for j, r in self.results.items()})
+                   joints={j: r.to_dict() for j, r in self.results.items()},
+                   k_slope_from_fit=getattr(self, "k_slope_fit", (None, "no common-mode fit")),
+                   eso_steer=eso)
         with open(base + ".json", "w") as f:
             json.dump(rep, f, indent=2, default=float)
         # Raw samples (time, value) per joint and signal, for offline analysis and re-fits:
@@ -874,6 +930,22 @@ class AutotuneNode(Node):
                     vals = ", ".join(f"{f}: {getattr(g, f):.6g}" for f in TUNED_FIELDS)
                     lines.append(f"    {j}: {{{vals}}}   # K={m.K:.4g} tau={m.tau:.4g} "
                                  f"delay={m.theta:.3f}")
+            ks = getattr(self, "k_slope_fit", (None, ""))
+            if ks[0] is not None:
+                # Commented out: the fit's inertia is the bare wheel's if the test ran on the
+                # stand (wheels in the air), so this k_slope can be off by a large factor.
+                # Only an on-ground fit is even a start value; the parked calibration is the
+                # real source (docs/DYNAMIC_PID.md section 5).
+                lines.append(f"    # slope_ff.k_slope: {ks[0]:.4g}   # ROUGH, from the common-mode drive"
+                             f" fit ({ks[1]}); meaningless if the wheels were in the air")
+            if eso and eso.get("suggested"):
+                e = eso["suggested"]
+                lines += ["    # Steering ESO add-on: passed its gate on the identified models",
+                          "    # (docs/DYNAMIC_PID.md section 7d). Opt-in: uncomment to use.",
+                          "    # eso.loops: steer",
+                          f"    # eso.ki_scale: {e['ki_scale']:g}"]
+                lines += [f"    # eso.steer.{k}: {e[k]:.5g}"
+                          for k in ("b0", "tau", "wo", "hold_band", "hold_cap")]
             with open(base + ".yaml", "w") as f:
                 f.write("\n".join(lines) + "\n")
         return base + ".json"

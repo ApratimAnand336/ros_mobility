@@ -5,7 +5,11 @@ Subscribes /imu/data, /odom (ground truth, odom = start pose, twist in base_foot
 /odometry/filtered (rover_ekf). Pairs by header stamp (sim time) and reports:
   IMU : rate, gyro z vs true yaw rate (RMS, correlation -> sign), accel z at rest,
         roll/pitch vs true roll/pitch
-  EKF : vx, vy, wz vs truth (RMS), final x/y/yaw error and the distance driven
+  EKF : vx, vy, wz vs truth (RMS), position error over the run (RMS, max) and final
+        x/y/yaw error vs the distance driven
+  GPS (when /gps/fix exists, team_ekf.launch.py use_gps:=true): fix rate and reported
+        sigma; /odometry/gps (navsat_transform's GPS in the odom frame) vs truth: RMS,
+        and the rotation between the two tracks (a wrong north/yaw_offset shows here)
 
 usage (stack + team_ekf.launch.py running, workspace sourced):
   python3 tools/check_team_ekf.py [wall_seconds=60]
@@ -19,7 +23,7 @@ import time
 import rclpy
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from sensor_msgs.msg import Imu
+from sensor_msgs.msg import Imu, NavSatFix
 
 
 def ts(h):
@@ -41,7 +45,9 @@ def wrap(a):
 class Check(Node):
     def __init__(self):
         super().__init__("check_team_ekf")
-        self.imu, self.gt, self.ekf, self.wb = [], [], [], []
+        self.imu, self.gt, self.ekf, self.wb, self.fix, self.og = [], [], [], [], [], []
+        self.create_subscription(NavSatFix, "/gps/fix", lambda m: self.fix.append(m), 50)
+        self.create_subscription(Odometry, "/odometry/gps", lambda m: self.og.append(m), 50)
         self.create_subscription(Imu, "/imu/data", lambda m: self.imu.append(m), 200)
         self.create_subscription(Odometry, "/odom", lambda m: self.gt.append(m), 200)
         self.create_subscription(Odometry, "/odometry/filtered", lambda m: self.ekf.append(m), 200)
@@ -70,6 +76,45 @@ def corr(a, b):
     sa = math.sqrt(sum((x - ma) ** 2 for x in a))
     sb = math.sqrt(sum((x - mb) ** 2 for x in b))
     return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (sa * sb) if sa and sb else float("nan")
+
+
+def check_gps(n, gt_t):
+    ft = [ts(m.header) for m in n.fix]
+    span = ft[-1] - ft[0]
+    sd = math.sqrt(n.fix[0].position_covariance[0])
+    print(f"GPS  : /gps/fix {len(ft)} fixes, {(len(ft) - 1) / span if span > 0 else 0:.1f} Hz of sim "
+          f"time, status {n.fix[0].status.status}, reported sigma {sd:.3f} m (frame "
+          f"{n.fix[0].header.frame_id})")
+    if not n.og:
+        print("       no /odometry/gps (navsat_transform not running or not initialised)")
+        return False
+    gx, gy, tx, ty = [], [], [], []
+    for m in n.og:
+        j = nearest(gt_t, ts(m.header), 0.006)
+        if j is not None:
+            g = n.gt[j].pose.pose.position
+            gx.append(m.pose.pose.position.x); gy.append(m.pose.pose.position.y)
+            tx.append(g.x); ty.append(g.y)
+    if len(gx) < 3:
+        print("       too few /odometry/gps samples paired with the truth")
+        return False
+    err = [math.hypot(a - c, b - d) for a, b, c, d in zip(gx, gy, tx, ty)]
+    # Rotation that best maps the truth track onto the GPS track (both from their first
+    # pair): a wrong north / yaw_offset rotates the GPS track about its first point.
+    cr = dt = 0.0
+    for a, b, c, d in zip(gx, gy, tx, ty):
+        u, v = a - gx[0], b - gy[0]
+        p, q = c - tx[0], d - ty[0]
+        cr += p * v - q * u
+        dt += p * u + q * v
+    rot = math.degrees(math.atan2(cr, dt))
+    print(f"       /odometry/gps minus truth ({len(err)} pairs): RMS {rms(err):.3f} m, max "
+          f"{max(err):.3f} m, mean offset ({sum(a - c for a, c in zip(gx, tx)) / len(gx):+.3f}, "
+          f"{sum(b - d for b, d in zip(gy, ty)) / len(gy):+.3f}) m; track rotation {rot:+.2f} deg")
+    ok = rms(err) < 3 * sd + 0.05 and abs(rot) < max(2.0, math.degrees(3 * sd / 5.0))
+    if not ok:
+        print("       GPS FAIL: error larger than 3 sigma, or the track is rotated (north?)")
+    return ok
 
 
 def main():
@@ -162,6 +207,12 @@ def main():
             ex.append(m.twist.twist.linear.x - g.linear.x)
             ey.append(m.twist.twist.linear.y - g.linear.y)
             ew.append(m.twist.twist.angular.z - g.angular.z)
+        perr = []
+        for m in n.ekf:
+            j = nearest(gt_t, ts(m.header), 0.011)
+            if j is not None:
+                g = n.gt[j].pose.pose.position
+                perr.append(math.hypot(m.pose.pose.position.x - g.x, m.pose.pose.position.y - g.y))
         last = n.ekf[-1]
         j = nearest(gt_t, ts(last.header), 0.02)
         dist = sum(math.hypot(n.gt[k].pose.pose.position.x - n.gt[k - 1].pose.pose.position.x,
@@ -176,9 +227,13 @@ def main():
             dyaw = math.degrees(wrap(rpy(p.orientation)[2] - rpy(g.orientation)[2]))
             print(f"       final position error {dxy:.3f} m after {dist:.2f} m driven "
                   f"({100 * dxy / dist if dist > 0 else 0:.1f} %), yaw error {dyaw:+.2f} deg")
+        if perr:
+            print(f"       position error over the run: RMS {rms(perr):.3f} m, max {max(perr):.3f} m")
     else:
         print("EKF  : no /odometry/filtered (is team_ekf.launch.py running?)")
         ok = False
+    if n.fix:
+        ok = check_gps(n, gt_t) and ok
     print("CHECK:", "OK" if ok else "FAIL")
     n.destroy_node()
     rclpy.shutdown()

@@ -55,6 +55,46 @@ SEQUENCES = {
         ("hold_crab", "crab", 0.0, 0.0, 0.0, 10.0, "hold"),
         ("final_stop", "ackermann", 0.0, 0.0, 0.0, 2.0),
     ],
+    # Over the test ramp (tools/unity_slope/SlopeRamp.cs: up from 3 m, plateau, down from
+    # 11 m, flat after ~16.6 m): climb, park on the up-slope, climb on, cross and descend.
+    "slope": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("climb", "ackermann", 0.5, 0.0, 0.0, 12.0),          # ~6 m: centre mid-ramp
+        ("hold_on_slope", "ackermann", 0.0, 0.0, 0.0, 8.0, "hold"),
+        ("climb_on", "ackermann", 0.5, 0.0, 0.0, 6.0),
+        ("cross_descend", "ackermann", 0.5, 0.0, 0.0, 20.0),   # ends on flat (~19 m)
+        ("final_stop", "ackermann", 0.0, 0.0, 0.0, 3.0),
+    ],
+    # Crab on the ramp (same forward ramp): climb to mid-slope, crab at 45 deg (half the
+    # slope along the wheels), crab sideways along the slope (none along the wheels), park.
+    "slope_crab": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("climb", "ackermann", 0.5, 0.0, 0.0, 10.0),          # ~5 m: centre on the ramp
+        ("crab_45_up", "crab", 0.25, 0.25, 0.0, 4.0),
+        ("crab_along", "crab", 0.0, 0.3, 0.0, 5.0),
+        ("hold_crabbed", "crab", 0.0, 0.0, 0.0, 6.0, "hold"),
+        ("crab_back", "crab", 0.0, -0.3, 0.0, 5.0),
+        ("final_stop", "crab", 0.0, 0.0, 0.0, 3.0),
+    ],
+    # Stall guard (tools/unity_slope -wall s,h on flat ground): drive into the obstacle and
+    # keep pushing, stop, back away. The drive grade of "push" fails by design when the
+    # wall blocks; the stall guard's own topic (/mobility/stall) is what is judged.
+    "block": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("push", "ackermann", 0.4, 0.0, 0.0, 14.0),
+        ("stop", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("back_off", "ackermann", -0.3, 0.0, 0.0, 4.0),
+        ("final_stop", "ackermann", 0.0, 0.0, 0.0, 2.0),
+    ],
+    # Side slope (ramp built to the right, SLOPE_AXIS=right): crab right up it (the rover
+    # rolls, it does not pitch), park on it, crab on over the top and down.
+    "slope_side": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("crab_up", "crab", 0.0, -0.4, 0.0, 14.0),            # ~5.6 m: mid-slope
+        ("hold_on_side", "crab", 0.0, 0.0, 0.0, 6.0, "hold"),
+        ("crab_on", "crab", 0.0, -0.4, 0.0, 30.0),            # over the top and down
+        ("final_stop", "crab", 0.0, 0.0, 0.0, 3.0),
+    ],
 }
 
 

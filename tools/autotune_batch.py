@@ -45,6 +45,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
                                 "mobility_core"))
 from mobility_core import PID, JointPlant, MotorParams, PIDGains, PlantParams  # noqa: E402
+from mobility_core.dynamic import DisturbanceObserver  # noqa: E402
 from mobility_core.estimators import SteerEstimator, TickVelocity  # noqa: E402
 from mobility_core.tuning import TuneConfig, program, tune_loop  # noqa: E402
 from mobility_core.tuning import pipeline, validate  # noqa: E402
@@ -108,8 +109,12 @@ class Case:
 class Loop:
     """One joint: PID at 100 Hz -> chain -> JointPlant (SUB substeps) -> chain -> PID."""
 
-    def __init__(self, case: Case, gains: PIDGains, i0=0.0):
+    def __init__(self, case: Case, gains: PIDGains, i0=0.0, obs=None, load=None):
         self.c = case
+        # ESO add-on beside the PID, as WheelController runs it (obs: ESOAddConfig)
+        self.obs = DisturbanceObserver(obs) if obs is not None else None
+        self.u_last = 0.0
+        self.load = load or (lambda t: 0.0)     # external torque on the joint, N m
         self.pid = PID(dataclasses.replace(gains, angular=(case.kind == "integrating")))
         self.pid.integral = i0
         self.p = JointPlant(case.motor, case.plant)
@@ -171,8 +176,13 @@ class Loop:
     def step(self, sp, sp_rate, gain_scale=1.0):
         t = self.k * TS
         y, rate = self._measure(t)
+        ua = 0.0
+        if self.obs is not None:
+            ua = self.obs.update(y, self.u_last, TS,
+                                 freeze=self.obs.in_hold(sp - y, sp_rate))
         u = self.pid.update(sp, y, TS, measured_rate=rate if self.c.kind == "integrating"
-                            else None, setpoint_rate=sp_rate)
+                            else None, setpoint_rate=sp_rate, u_add=ua)
+        self.u_last = u
         u_cmd = u
         if self.c.chain == "frames":
             period = max(1, int(round(1.0 / (self.c.fps * TS))))
@@ -183,8 +193,9 @@ class Loop:
             u_cmd = round(u_cmd * 127) / 127          # 7-bit PWM (pwm_max 127), as the MCU
         self.ubuf.append(u_cmd)
         u_act = self.ubuf.pop(0) * self.c.sign
+        ld = self.load(t)
         for _ in range(SUB):
-            self.p.step(u_act, TS / SUB)
+            self.p.step(u_act, TS / SUB, load_torque=ld)
         self.k += 1
         return u, y, rate
 
@@ -201,7 +212,7 @@ def scale_feedback(g: PIDGains, s):
     return dataclasses.replace(g, kp=g.kp * s, ki=g.ki * s, kd=g.kd * s)
 
 
-def true_response(case, gains, cfg: TuneConfig):
+def true_response(case, gains, cfg: TuneConfig, obs=None):
     """Verification move on the true plant, without measurement noise (we are judging
     the loop's dynamics; noise would make the oscillation count meaningless).
     -> metrics of the out move."""
@@ -214,7 +225,7 @@ def true_response(case, gains, cfg: TuneConfig):
             else gains.i_limit)
     worst = None
     for start in (0.0, f, -f):
-        u, y, _, truth = Loop(quiet, gains, i0=start).run(sp, rt)
+        u, y, _, truth = Loop(quiet, gains, i0=start, obs=obs).run(sp, rt)
         m = move_metrics(sp, truth, u, TS, cfg.verify_amp, i0, i1,
                          band_abs=cfg.verify_band_abs)
         if worst is None:
@@ -226,10 +237,10 @@ def true_response(case, gains, cfg: TuneConfig):
     return worst
 
 
-def stable_at(case, gains, cfg, scale):
+def stable_at(case, gains, cfg, scale, obs=None):
     """No sustained oscillation with the feedback gains scaled. Slow creep onto the
     target (friction, backlash) is not instability either."""
-    m = true_response(case, scale_feedback(gains, scale), cfg)
+    m = true_response(case, scale_feedback(gains, scale), cfg, obs)
     band = max(cfg.verify_band_abs, 0.05 * abs(cfg.verify_amp))
     # Sustained oscillation = the error keeps changing sign AND is still beyond the band
     # at the end of the hold. Flicker at the sensor's quantisation level (sign changes,
@@ -238,11 +249,11 @@ def stable_at(case, gains, cfg, scale):
     return m["sat_frac"] < 0.2 and not oscillating
 
 
-def true_hold_jitter(case, gains, cfg, hold=6.0):
+def true_hold_jitter(case, gains, cfg, hold=6.0, obs=None):
     """Park at verify_amp on the true plant (noise-free) -> back-and-forth (rad)."""
     quiet = Case(**{**vars(case), "noise": 0.0})
     sp, rt = program([(0.0, 0.5), (cfg.verify_amp, hold, cfg.verify_rate)], TS)
-    _, _, _, truth = Loop(quiet, gains).run(sp, rt)
+    _, _, _, truth = Loop(quiet, gains, obs=obs).run(sp, rt)
     i = int(np.argmax(np.isclose(sp, cfg.verify_amp)))
     return validate.hold_jitter(truth[i:], TS)
 
@@ -520,6 +531,132 @@ def hindcasts():
     return ok
 
 
+# -- ESO add-on (steer): gate on the model, then judge on the true plant ---------------
+HOLD_BAND_X = float(os.environ.get("ESO_HOLD_BAND_X", "1.0"))  # x PID deadzone
+HOLD_CAP_FRAC = float(os.environ.get("ESO_HOLD_CAP_FRAC", "0.5"))
+LOAD_DUTY = 0.15     # load step while parked, as duty (x stall torque): scrub / side slope
+
+
+def load_test(case, gains, cfg, obs=None):
+    """Park at verify_amp, then a load torque step (LOAD_DUTY x stall) for 3 s and its
+    release. -> (peak |error| rad, IAE rad s) from the step on, true plant, noise-free."""
+    quiet = Case(**{**vars(case), "noise": 0.0})
+    sp, rt = program([(0.0, 0.5), (cfg.verify_amp, 6.0, cfg.verify_rate)], TS)
+    t_on = int(np.argmax(np.isclose(sp, cfg.verify_amp))) * TS + 1.5
+    tq = LOAD_DUTY * case.motor.stall_torque
+    load = lambda t: tq if t_on <= t < t_on + 3.0 else 0.0  # noqa: E731
+    _, _, _, truth = Loop(quiet, gains, obs=obs, load=load).run(sp, rt)
+    i = int(t_on / TS)
+    e = np.abs(sp[i:] - truth[i:])
+    return float(e.max()), float(e.sum() * TS)
+
+
+def trial_eso(args):
+    kind, chain, seed = args
+    rng = random.Random(seed)
+    case = random_case(kind, chain, rng, seed)
+    base = defaults_for(case)
+    cfg = config_for(case.kind)
+    row = case.describe()
+    sigma = noise_at_rest(case, base)
+    sp, rt = excitation(case.kind)
+    u, y, rate, _ = Loop(case, base).run(sp, rt)
+    res = tune_loop("j", case.kind, u, y, base, cfg, noise_sigma=sigma, rate=rate)
+    T = case.truth()
+    row.update(pid_accepted=res.accepted, b0_true=T["K"] / T["tau"], tau_true=T["tau"])
+    if not res.accepted:
+        row.update(eso_accepted=False, eso_reasons="PID not accepted")
+        return row
+    g = res.gains
+    gcfg = pipeline.ESOGateConfig(hold_cap_frac=HOLD_CAP_FRAC, hold_band_x=HOLD_BAND_X)
+    gate = pipeline.eso_gate(res.model, g, cfg, gcfg)
+    row.update(eso_accepted=gate["accepted"], eso_reasons=" | ".join(gate["reasons"]),
+               wo=gate["wo"], b0=gate["b0"], tau=gate["tau"], K=res.model.K,
+               K_true=T["K"], pred_iae=gate["metrics"].get("pred_iae"),
+               pred_pid_iae=gate["metrics"].get("pid_iae"))
+    # PID alone on the true plant
+    pm = true_response(case, g, cfg)
+    row.update(pid_iae=pm["iae"], pid_ok=response_ok(pm, cfg),
+               pid_jitter=true_hold_jitter(case, g, cfg),
+               pid_stable2x=stable_at(case, g, cfg, 2.0))
+    row["pid_load_peak"], row["pid_load_iae"] = load_test(case, g, cfg)
+    # Judge the ESO on the true plant whether or not the gate accepted it, so the gate's
+    # misses (accepted but bad) and its caution (refused but fine) are both visible.
+    obs = pipeline.eso_from_model(res.model, gate["wo"], gcfg,
+                                  hold_band=g.deadzone * HOLD_BAND_X)
+    ge = dataclasses.replace(g, ki=g.ki * gate["ki_scale"])
+    em = true_response(case, ge, cfg, obs)
+    row.update(eso_iae=em["iae"], eso_ok=response_ok(em, cfg), eso_flips=em["flips"],
+               eso_jitter=true_hold_jitter(case, ge, cfg, obs=obs),
+               eso_stable2x=stable_at(case, ge, cfg, 2.0, obs),
+               # observer twice as aggressive (b0 underestimated by 2)
+               eso_stable_b0half=stable_at(case, ge, cfg, 1.0, dataclasses.replace(
+                   obs, b0=obs.b0 * 0.5)))
+    row["eso_load_peak"], row["eso_load_iae"] = load_test(case, ge, cfg, obs)
+    return row
+
+
+def summarise_eso(rows, title):
+    n = len(rows)
+    print(f"\n== ESO add-on, {title}: {n} plants ==")
+    tuned = [r for r in rows if r["pid_accepted"]]
+    acc = [r for r in tuned if r["eso_accepted"]]
+    print(f"  PID accepted {len(tuned)}/{n}; ESO gate accepted {len(acc)}/{len(tuned)}")
+    if not tuned:
+        return True
+    lim = SETTINGS["integrating"][0].hold_jitter_max
+    unsafe = [r for r in acc if not (r["eso_stable2x"] and r["eso_stable_b0half"])]
+    bad = [r for r in acc if not r["eso_ok"]]
+    hunt = [r for r in acc if r["eso_jitter"] > max(lim, r["pid_jitter"])]
+    print(f"  accepted but unstable (PID x2 or b0 x0.5)    {len(unsafe)}   <- must be 0")
+    print(f"  accepted, true response outside 1.5x limits  {len(bad)}   <- must be 0")
+    print(f"  accepted, hunts more than PID and > {math.degrees(lim):.1f} deg  {len(hunt)}"
+          "   <- must be 0")
+    refused_fine = [r for r in tuned if not r["eso_accepted"] and r["eso_ok"]
+                    and r["eso_stable2x"] and r["eso_stable_b0half"]]
+    print(f"  refused but fine on the true plant           {len(refused_fine)}")
+    if acc:
+        f = lambda k: np.array([r[k] for r in acc], float)  # noqa: E731
+        b0e = f("b0") / f("b0_true")
+        print(f"  b0 from the fit / true b0: median {np.median(b0e):.2f}, "
+              f"range {b0e.min():.2f}-{b0e.max():.2f}   (wo chosen: "
+              f"{dict(zip(*np.unique(f('wo'), return_counts=True)))})")
+        ri = f("eso_iae") / f("pid_iae")
+        rp = f("eso_load_peak") / f("pid_load_peak")
+        rl = f("eso_load_iae") / f("pid_load_iae")
+        print(f"  move IAE  ESO/PID: median {np.median(ri):.2f} (p10 {np.percentile(ri, 10):.2f},"
+              f" p90 {np.percentile(ri, 90):.2f})")
+        print(f"  load step peak error ESO/PID: median {np.median(rp):.2f}  "
+              f"(PID median {np.degrees(np.median(f('pid_load_peak'))):.2f} deg -> ESO "
+              f"{np.degrees(np.median(f('eso_load_peak'))):.2f} deg)")
+        print(f"  load step IAE ESO/PID: median {np.median(rl):.2f}")
+        print(f"  parked jitter: PID median {np.degrees(np.median(f('pid_jitter'))):.2f} deg,"
+              f" ESO {np.degrees(np.median(f('eso_jitter'))):.2f} deg")
+    rej = [r for r in tuned if not r["eso_accepted"]]
+    for r in rej[:4]:
+        print(f"    refused: {r['eso_reasons'][:140]}")
+    ok = not unsafe and not bad and not hunt
+    print(f"  -> ESO safety {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+def run_eso(n, chains, jobs, csv_path=None):
+    tasks = [("integrating", c, 1000 * i + zlib.crc32(f"integrating/{c}".encode()) % 997)
+             for c in chains for i in range(n)]
+    with Pool(jobs) as pool:
+        rows = pool.map(trial_eso, tasks, chunksize=2)
+    if csv_path:
+        keys = sorted({k for r in rows for k in r})
+        with open(csv_path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=keys)
+            w.writeheader()
+            w.writerows(rows)
+    ok = True
+    for c in chains:
+        ok &= summarise_eso([r for r in rows if r["chain"] == c], f"steer / {c}")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -530,7 +667,12 @@ def main():
     ap.add_argument("--csv")
     ap.add_argument("--hindcasts", action="store_true", help="only the L2 hindcasts")
     ap.add_argument("--faults", action="store_true", help="only the fault cases")
+    ap.add_argument("--eso", action="store_true",
+                    help="steer ESO add-on: gate on the model, judged on the true plant")
     a = ap.parse_args()
+    if a.eso:
+        chains = ["ideal", "bench"] if a.scenario == "all" else [a.scenario]
+        sys.exit(0 if run_eso(a.n, chains, a.jobs, a.csv) else 1)
     if a.hindcasts or a.faults:
         ok1 = hindcasts() if a.hindcasts else True
         ok2 = faults() if a.faults else True

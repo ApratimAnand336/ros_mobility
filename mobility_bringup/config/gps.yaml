@@ -1,0 +1,42 @@
+# GPS/GNSS for the team's EKF (rover_ekf: /gps/fix -> navsat_transform -> /odometry/gps -> EKF x, y).
+# Read by team_ekf.launch.py (use_gps:=true) and by gps_sim (the simulated receiver).
+# See mobility_bringup/docs/TEAM_EKF.md, section "GPS".
+#
+# Sim vs real:
+#   world, mode, modes, seed  -> simulator only (Unity has no Earth; we pin one onto it)
+#   antenna, heading          -> both: copy to the real rover with the measured values
+
+# Where the Unity world sits on Earth (sim only). Unity's origin = this datum.
+# Placeholder: Mars Desert Research Station, Utah (URC site). Any place works.
+world:
+  datum: {lat: 38.406300, lon: -110.791700, alt: 1350.0}
+  # Which Unity world axis points north: +z, -z, +x or -x. East is 90 deg clockwise of it
+  # seen from above, so "+z" gives north = Unity +z, east = Unity +x (the Scene view's top
+  # view read like a map).
+  unity_north_axis: "+z"
+
+# navsat_transform needs the IMU's yaw relative to east (ENU). Our IMU has no magnetometer;
+# in sim its yaw is measured in Unity's world axes, so the offset follows from
+# unity_north_axis ("auto": +z -> pi/2). Real rover: set the number for your IMU/INS
+# (yaw_enu = yaw_offset + yaw_imu) and the site's magnetic declination if the IMU uses
+# magnetic north.
+heading:
+  yaw_offset: auto
+  magnetic_declination: 0.0
+
+# Antenna (frame gps_link) in base_footprint: x forward, y left, z up, metres.
+# Placeholder: near the back on a mast, 1.0 m above the ground. Measure on the rover.
+antenna:
+  frame_id: gps_link
+  xyz: [-0.30, 0.0, 1.00]
+
+# Receiver model for the simulator. Launch argument gps_mode:=... overrides `mode`.
+mode: rtk
+modes:
+  # RTK fix (base station corrections): ~1-2 cm.
+  rtk:      {rate: 10.0, white_h: 0.01, white_v: 0.02, drift_h: 0.01, drift_v: 0.02, drift_tau: 60.0,  status: 2}
+  # Plain single-receiver GNSS: ~2 m, wandering slowly (minutes).
+  standard: {rate: 5.0,  white_h: 0.30, white_v: 0.50, drift_h: 1.50, drift_v: 2.50, drift_tau: 120.0, status: 0}
+  # No error at all: checks the pipeline (datum, north, antenna, timing), not the filter.
+  perfect:  {rate: 10.0, white_h: 0.0,  white_v: 0.0,  drift_h: 0.0,  drift_v: 0.0,  drift_tau: 60.0,  status: 2}
+seed: 1

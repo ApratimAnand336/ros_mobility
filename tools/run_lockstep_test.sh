@@ -23,6 +23,13 @@ if [ ! -d $T ]; then
 fi
 rm -rf $T/Assets/Scripts/CoupledDiff && cp -r "$PROJ/Assets/Scripts/CoupledDiff" "$PROJ/Assets/Scripts/CoupledDiff.meta" $T/Assets/Scripts/
 cp "$HERE/BridgeTestRunner.cs" $T/Assets/Test/ && cp "$HERE/BridgeBoot.cs" $T/Assets/Test/Editor/
+# SLOPE_TEST=1: ros_mobility's slope variant of the boot script + the runtime ramp builder
+# (tools/unity_slope), copied into the throwaway project only. ROS_unity is not touched.
+rm -f $T/Assets/Test/SlopeRamp.cs $T/Assets/Test/SlopeRamp.cs.meta
+if [ -n "$SLOPE_TEST" ]; then
+  cp /home/apratim/ros_mobility/tools/unity_slope/BridgeBoot.cs $T/Assets/Test/Editor/
+  cp /home/apratim/ros_mobility/tools/unity_slope/SlopeRamp.cs $T/Assets/Test/
+fi
 
 ulimit -n 4096   # Unity's mono asserts (pal_utilities ToFileDescriptor) with a huge fd limit
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-79}
@@ -40,7 +47,7 @@ fi
   --ros-args -p ROS_IP:=127.0.0.1 > $WORK/$TAG.endpoint.log 2>&1 &
 EP=$!
 "$UNITY" -batchmode -nographics -disable-assembly-updater -projectPath $T -executeMethod BridgeBoot.Run \
-  -logFile $ULOG -runSeconds $RUN -targetFps $FPS -traceOut $WORK/$TAG.csv > /dev/null 2>&1 &
+  -logFile $ULOG -runSeconds $RUN -targetFps $FPS ${SLOPE_DEG:+-slopeDeg $SLOPE_DEG} ${SLOPE_AXIS:+-slopeAxis $SLOPE_AXIS} ${SLIP_PATCH:+-slipPatch $SLIP_PATCH} ${WALL:+-wall $WALL} -traceOut $WORK/$TAG.csv > /dev/null 2>&1 &
 UP=$!
 cleanup() { kill $UP 2>/dev/null; [ "$LP" != 0 ] && kill -INT $LP 2>/dev/null; sleep 2; kill $EP 2>/dev/null; kill -9 $UP $EP 2>/dev/null; }
 LP=0; trap cleanup EXIT

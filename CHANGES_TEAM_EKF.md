@@ -20,7 +20,7 @@ message formats from the wheel relays on), and later on the real rover.
   `steer_wheel_splitter` -> 4× `steer_wheel_relay` -> `wheel_body_velocity`.
 - 1 IMU on `/imu/data` (`imu_link`, 100 Hz) through `covariance_relay` -> `/imu_relay`
   (roll, pitch and the angular rates are fused; yaw and acceleration are not).
-- GPS is wired (`use_gps:=true`) but nothing publishes `/gps/fix` yet.
+- GPS is wired (`use_gps:=true`); nothing in Gazebo publishes `/gps/fix`. Unity: section 9.
 - Covariances are set by the team's nodes (wheel relays, `covariance_relay`), not by us.
 
 ## 3. Changes in ros_mobility (this repo)
@@ -148,4 +148,42 @@ Add RoverImu (Gazebo-equivalent IMU + ground-truth /odom) for the team's EKF
   ROS conventions) and ground truth /odom; auto-attaches to the rover
 - MobilityBridge.cs: PhysicsTimeNow + ToTimeMsg (shared physics clock), no behaviour change
 - README: IMU section, sourcing order (dummy rover_ekf in ros_ws)
+```
+
+## 9. Addendum (2026-12-03): GPS on Unity
+
+Design, config keys and results: [TEAM_EKF.md §5](mobility_bringup/docs/TEAM_EKF.md#5-gps-added-2026-12-03).
+Short version: a simulated receiver turns Unity's ground-truth pose into `/gps/fix`, so the
+team's navsat_transform and `ekf_rover_gazebo_gps.yaml` run unchanged. Datum, north
+(Unity +z), antenna, heading offset and receiver model (`rtk` | `standard` | `perfect`)
+live in `config/gps.yaml`. RTK keeps the EKF within a few cm (2.6 cm RMS); plain GPS
+(~1.5 m) is worse than no GPS over short runs.
+
+| Repo | File | | What |
+|---|---|---|---|
+| ros_mobility | `mobility_bringup/config/gps.yaml` | new | datum, north axis, heading offset, antenna, receiver modes |
+| ros_mobility | `mobility_core/mobility_core/gnss.py`, `test/test_gnss.py` | new | ENU <-> lat/lon, north/yaw_offset, noise model; 14 tests |
+| ros_mobility | `mobility_ros/mobility_ros/gps_sim.py` (+ `setup.py` entry, `package.xml` python3-yaml) | new | the simulated receiver |
+| ros_mobility | `mobility_bringup/launch/team_ekf.launch.py` | modified | `use_gps`, `gps_mode`, `gps_source`, `gps_config`: navsat_transform, antenna TF, gps_sim |
+| ros_mobility | `tools/check_team_ekf.py` | modified | GPS rate/sigma, `/odometry/gps` vs truth, track rotation, EKF position error over the run |
+| ros_mobility | `mobility_bringup/docs/TEAM_EKF.md`, this file, `unity/.../RoverImu.cs` | modified | docs, reference copy |
+| ROS_unity | `unity/Assets/Scripts/CoupledDiff/RoverImu.cs` | modified, +22 lines | also publishes `/unity/base_pose` (ground-truth pose in Unity's world, ROS axes) |
+
+Advised for the team repo: nothing required. `navsat_transform.yaml` has `yaw_offset: 0`,
+which is only right for an IMU whose yaw is 0 facing east; our launch overrides it from
+`gps.yaml`. For the real rover, set it for the actual IMU/INS.
+
+Commit messages:
+```
+GPS for the team's EKF on Unity: gps_sim, gps.yaml, navsat in team_ekf.launch.py
+
+- config/gps.yaml: datum, Unity north axis, heading offset, antenna, receiver modes
+  (rtk | standard | perfect)
+- mobility_core/gnss.py (+ tests): ENU <-> lat/lon, yaw_offset, noise model
+- gps_sim: Unity /unity/base_pose -> /gps/fix (NavSatFix)
+- team_ekf.launch.py: use_gps, gps_mode, gps_source, gps_config
+- check_team_ekf.py: GPS checks; docs TEAM_EKF.md §5
+```
+```
+RoverImu: also publish /unity/base_pose (ground-truth world pose for the GPS simulator)
 ```

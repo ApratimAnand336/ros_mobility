@@ -357,3 +357,125 @@ def excitation_program(loop, exc, Ts):
 def verify_program(cfg: TuneConfig, Ts):
     from .excitation import program, verify_legs
     return program(verify_legs(cfg.verify_amp, cfg.verify_hold), Ts, cfg.verify_rate)
+
+
+# -- ESO add-on gate (steer; docs/DYNAMIC_PID.md section 7d) --------------------------
+@dataclass
+class ESOGateConfig:
+    """Settings for checking the ESO add-on on the identified model before it is offered.
+    Opt-in: nothing here changes the PID gate or the gains it accepts."""
+    wo_ladder: tuple = (20.0, 15.0, 10.0)   # rad/s, fastest observer first
+    ki_scale: float = 0.25                   # PID ki x this while the ESO runs
+    out_limit: float = 0.5                   # duty
+    rate_limit: float = 2.0                  # duty/s
+    b0_errs: tuple = (0.5, 2.0)              # observer b0 wrong by these factors (robustness)
+    tau_min: float = 1e-3                    # s, floor on the model lag used for b0 = K/tau
+    iae_slack: float = 1.3                   # move IAE with the ESO <= PID's x this
+    load: float = 0.15                       # duty, load step while parked (scrub, slope)
+    load_gain: float = 0.8                   # ESO's predicted load IAE <= PID's x this
+    hold_band_x: float = 1.0                 # observer hold band = PID deadzone x this
+    hold_cap_frac: float = 0.5               # held push <= this x identified friction
+                                             # (0.7 left 2/100 bench plants hunting)
+
+
+def eso_from_model(model: sysid.Model, wo, gcfg: ESOGateConfig, b0_scale=1.0,
+                   hold_band=0.0):
+    """-> ESOAddConfig from the autotuner's fit: b0 = K / tau, tau = the fitted lag.
+    hold_band: normally the PID's deadzone; hold_cap then = hold_cap_frac x the identified
+    friction (see ESOAddConfig)."""
+    hold_cap = gcfg.hold_cap_frac * max(model.friction, 0.0) if hold_band > 0.0 \
+        else math.inf
+    from ..dynamic.eso import ESOAddConfig
+    tau = max(model.tau, gcfg.tau_min)
+    return ESOAddConfig(order=2 if model.kind == "integrating" else 1,
+                        b0=b0_scale * model.K / tau, tau=tau, wo=float(wo),
+                        out_limit=gcfg.out_limit, rate_limit=gcfg.rate_limit,
+                        angular=model.kind == "integrating", hold_band=hold_band,
+                        hold_cap=hold_cap)
+
+
+def _eso_checks(model, g, obs, cfg: TuneConfig, label):
+    """Same limits the PID gate uses, with the ESO running. -> (reasons, verify metrics)."""
+    reasons = []
+    v = validate.verify_on_model(model, g, cfg.verify_amp, cfg.verify_hold, cfg.verify_rate,
+                                 band_abs=cfg.verify_band_abs, observer=obs)
+    band = max(cfg.verify_band_abs, 0.05 * abs(cfg.verify_amp))
+    over = v["overshoot"] * abs(cfg.verify_amp) if cfg.overshoot_abs_max > 0.0 \
+        else v["overshoot"]
+    lim = cfg.overshoot_abs_max if cfg.overshoot_abs_max > 0.0 else cfg.overshoot_max
+    if over > lim:
+        reasons.append(f"{label}: overshoot {over:.3f} > {lim}")
+    if not v["settled"]:
+        reasons.append(f"{label}: does not settle")
+    if v["flips"] > 4 and v["ss_err"] >= band:
+        reasons.append(f"{label}: oscillates ({v['flips']} sign changes)")
+    if v["sat_frac"] >= 0.2:
+        reasons.append(f"{label}: saturated {100 * v['sat_frac']:.0f} %")
+    return reasons, v
+
+
+def eso_gate(model: sysid.Model, g: PIDGains, cfg: TuneConfig,
+             gcfg: ESOGateConfig = None):
+    """Offer the ESO add-on for one loop only if, on the identified model, PID (ki scaled)
+    + ESO passes the PID gate's own response limits on: the nominal model, the perturbed
+    model (K x k_perturb, extra delay as in evaluate()), and the nominal model with the
+    observer's b0 wrong by each factor in b0_errs; it must not hunt more when parked than
+    the limit, its move IAE must not exceed the PID-alone IAE x iae_slack, and it must
+    actually help: the IAE after a load step while parked (what the ESO is for: scrub,
+    side slope, terrain) must be at most load_gain x the PID's.
+    Fastest observer first. -> dict(accepted, wo, b0, tau, ki_scale, reasons, metrics).
+
+    Caveat (docs/DYNAMIC_PID.md section 7d): the model hides some of the real chain (EKF
+    lag, encoder quantisation), so a pass here is necessary, not sufficient; the bench and
+    true-plant harness (tools/autotune_batch.py --eso) are the next checks."""
+    gcfg = gcfg or ESOGateConfig()
+    out = dict(accepted=False, wo=None, b0=None, tau=None, ki_scale=gcfg.ki_scale,
+               reasons=[], metrics={})
+    if model is None or not (model.K > 0.0) or not math.isfinite(model.tau):
+        out["reasons"] = ["no usable model"]
+        return out
+    ge = dataclasses.replace(g, ki=g.ki * gcfg.ki_scale)
+    hb = g.deadzone * gcfg.hold_band_x
+    base = validate.verify_on_model(model, g, cfg.verify_amp, cfg.verify_hold,
+                                    cfg.verify_rate, band_abs=cfg.verify_band_abs)
+    extra = max(1, math.ceil((cfg.theta_perturb - 1.0) * model.delay_steps),
+                model.hold if model.hold > 1 else 0)
+    if cfg.jitter > 0.0:
+        extra += math.ceil(cfg.jitter / cfg.Ts - 1e-9)
+    pert = model.scaled(K_scale=cfg.k_perturb, extra_delay_steps=extra)
+    base_jit = validate.hold_on_model(model, g, cfg.verify_amp, cfg.verify_rate,
+                                      cfg.hold_check_time) if cfg.hold_jitter_max > 0 else 0.0
+    base_load = validate.load_on_model(model, g, cfg.verify_amp, cfg.verify_rate, gcfg.load)
+    last = None
+    for wo in gcfg.wo_ladder:
+        obs = eso_from_model(model, wo, gcfg, hold_band=hb)
+        reasons, v = _eso_checks(model, ge, obs, cfg, "nominal")
+        r2, _ = _eso_checks(pert, ge, obs, cfg, "perturbed model")
+        reasons += r2
+        for e in gcfg.b0_errs:
+            r3, _ = _eso_checks(model, ge, eso_from_model(model, wo, gcfg, e, hb), cfg,
+                                f"b0 x{e:g}")
+            reasons += r3
+        jit = 0.0
+        if cfg.hold_jitter_max > 0.0:
+            jit = validate.hold_on_model(model, ge, cfg.verify_amp, cfg.verify_rate,
+                                         cfg.hold_check_time, observer=obs)
+            if jit > max(cfg.hold_jitter_max, base_jit):
+                reasons.append(f"hunts when parked: {jit:.4f} > {cfg.hold_jitter_max}")
+        if v["iae"] > gcfg.iae_slack * base["iae"]:
+            reasons.append(f"slower moves than the PID: IAE {v['iae']:.4f} vs "
+                           f"{base['iae']:.4f}")
+        ld = validate.load_on_model(model, ge, cfg.verify_amp, cfg.verify_rate, gcfg.load,
+                                    observer=obs)
+        if ld[1] > gcfg.load_gain * base_load[1]:
+            reasons.append(f"no help against a load: IAE {ld[1]:.4f} vs {base_load[1]:.4f}")
+        m = dict(pred_iae=v["iae"], pid_iae=base["iae"], pred_overshoot=v["overshoot"],
+                 pred_hold_jitter=jit, pid_hold_jitter=base_jit, pred_load_peak=ld[0],
+                 pid_load_peak=base_load[0], pred_load_iae=ld[1], pid_load_iae=base_load[1])
+        last = (wo, obs, reasons, m)
+        if not reasons:
+            break
+    wo, obs, reasons, m = last
+    out.update(accepted=not reasons, wo=wo, b0=obs.b0, tau=obs.tau, reasons=reasons,
+               metrics=m, hold_band=obs.hold_band, hold_cap=obs.hold_cap)
+    return out

@@ -234,6 +234,49 @@ u = kv·sp + ks·sign(sp) + kr·d(sp)/dt + kp·e + I − kd·d(meas)/dt (filtere
 - **Still required:** a command watchdog on the elec side. `mobility_can` has none, and
   whether the MCU firmware stops the motors is unknown (OPEN Q2, `docs/ELEC_INTERFACE.md`).
 
+### Caution: slopes the motors cannot climb
+
+A motor that pushes without turning has no back-EMF, so its current is set only by the
+load: **stopped half way up a slope, the drive motors carry current in proportion to the
+slope for as long as the rover stays there, and they heat up.** This happens when a slope
+is too steep for the motors, and also when it is climbable but long enough to spend the
+motors' heat budget. With the placeholder motor numbers, 30° needs ~13 A per wheel
+against a 10 A continuous rating (real numbers: OPEN Q26).
+
+With `wheel_controller` `stall.enabled: true` (default **off**; branch `dynamic-pid-v1`,
+`mobility_bringup/docs/DYNAMIC_PID.md` §7e):
+
+- **Detection, the drive overload alarm.** A wheel that is asked to move, has stopped
+  while pushing at its current limit, and is then pushed backwards; or one held in place
+  (or crawling at a fraction of its command) above its continuous current with its heat
+  budget spent. Tested against false alarms in 396 randomised normal drives (slopes up
+  to 25°, hill starts, stop-go, reversals, downhill braking, slip, noise, 20 Hz feedback,
+  motor mismatch; 1197 drives over 3 seed sets): **0 false alarms**; 98-99.5 % of real
+  overloads caught (`tools/stall_fp_sim.py`). Unity: 0 false alarms in 10 runs; a
+  deliberate overload on a 25° ramp was caught and backed down to flat ground. The current
+  is *estimated*, so zero false alarms costs a few missed overloads until the battery
+  voltage or the motor current is measured (Q26).
+- **Response.** The alarm is published on `/mobility/stall` (`"overload"`), as an ERROR
+  log line and as an ERROR diagnostic, and the rover **holds** (the guard never limits
+  braking, so it is never let roll away). Control goes back to the planner once the drive
+  command has been stopped for 0.5 s.
+- **Retreat (off by default, 2026-12-05).** With `stall.retreat.enabled: true` the rover
+  also **backs down the way it came** (0.1 m/s, steering held) until the motor load drops,
+  or 2 m / 20 s, and **never further than the ground it just drove over** under the
+  current command. It has no perception of what is behind it, so on the rover any reverse
+  motion should come from (or be approved by) the planner / rear perception; keep it off
+  there. It is meant for the Unity tests.
+- **What autonomy must do:** on an `overload` alarm, **flag that path segment as not
+  climbable** and plan around it. Do not re-attempt the same climb: the motors are hot,
+  and the next attempt will fail sooner. A dedicated stress signal for the planner may be
+  added later; until then `/mobility/stall` is the interface.
+- **Limits of this:** the motor current is *estimated* from the motor model (no current
+  sensor yet); a slope steeper than the motors can even hold cannot be held by any
+  software (it backs down faster than commanded); and a parked rover on a steep slope
+  still holds at high current (flagged `hold_hot`, not cut: releasing a hold rolls the
+  rover). Whether the gearboxes self-lock or the driver can brake changes all of this
+  (Q26).
+
 ## Verification status (2026-11-25)
 - **`colcon test`:** 43 unit tests pass. They cover kinematics, PID, motor model, a
   closed loop with all 8 PIDs, the steering EKF and wheel-speed estimator, the elec

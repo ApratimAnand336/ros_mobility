@@ -41,7 +41,8 @@ class WheelController:
     def __init__(self, wheel_names, steer_gains: PIDGains, drive_gains: PIDGains,
                  cos_scaling=True, per_joint_gains=None, steer_release=0.0,
                  controllers=None, observers=None, drive_observer_common=None,
-                 stall_guard=None, retreat: RetreatConfig = None):
+                 stall_guard=None, retreat: RetreatConfig = None,
+                 park_retrace: RetreatConfig = None):
         """per_joint_gains: optional {joint_name: PIDGains} overriding the shared ones.
         steer_release: rad. If a wheel's drive target is 0 and its steer error is above
         this, the drive loop lets the wheel roll freely (u = 0, integrator cleared)
@@ -61,7 +62,14 @@ class WheelController:
         (slip detector) so a spinning wheel is not taken for a stalled one.
         retreat: optional RetreatConfig: on a drive overload from the stall guard, back the
         rover down the way it came, then hold (self.alarm describes it). None = alarm
-        only (the guard still holds the rover: no limits on an overloaded joint)."""
+        only (the guard still holds the rover: no limits on an overloaded joint).
+        park_retrace: optional RetreatConfig for the PARKED supervisor: when the guard
+        reports a parked hold that is overheating (hot_holds(): on a slope above the
+        continuous rating, heat budget nearly spent), raise the alarm and, if this is
+        given and it is safe, retrace the last path driven (only the ground just crossed,
+        and only if that is downhill: the hold pushes the way the rover came up), then
+        hold. Without it, or when retracing is not safe: alarm only (the operator acts).
+        Either way the alarm stays up until a drive command arrives (acknowledged)."""
         self.wheels = list(wheel_names)
         per_joint_gains = per_joint_gains or {}
         self.pids = {}
@@ -86,6 +94,8 @@ class WheelController:
         self.retreat = retreat
         self.alarm = None        # None | dict(state, reason, t, travel, ...)
         self.driven = 0.0        # rad: net wheel travel along the current drive command
+        self.park_retrace = park_retrace
+        self.seg = None          # last motion: dict(driven rad, dirs {drive: -1..1}, steer)
         self.alarm_events = []   # (kind, message) for the node to log once
         self.slipping = {}
         self.u_lim = {}
@@ -185,11 +195,42 @@ class WheelController:
             elif d in velocities:
                 out[d] = self.pids[d].update(target, velocities[d], dt,
                                              u_add=extra.get(d, 0.0), u_lim=lims.get(d))
+                post = getattr(self.guard, "post", None)    # CBF filter: hard rules
+                if post is not None:
+                    out[d] = post(d, out[d])
             else:
                 out[d] = 0.0
         self.last_u = dict(out)
         self.last_ext = ext
         return out
+
+    def _parked_alarm(self, hot, drives):
+        """Parked hold overheating on a slope -> alarm; retrace the last path if safe."""
+        g, pr, seg = self.guard, self.park_retrace, self.seg
+        heat = max(g.j[j].heat for j in hot)
+        why_not = None
+        if pr is None:
+            why_not = "retracing is off (stall.park_retrace.enabled)"
+        elif seg is None or seg["driven"] <= 1e-3:
+            why_not = "no path just driven to retrace"
+        elif not all(self.last_u.get(j, 0.0) * seg["dirs"].get(j, 0.0) > 0.0 for j in hot):
+            # the hold must push the way the rover last drove (it came UP that way);
+            # otherwise retracing would climb
+            why_not = "retracing would go uphill"
+        limit = 0.0 if why_not else min(pr.max_travel, seg["driven"])
+        reason = (f"parked hold on a slope is overheating ({', '.join(hot)}, heat {heat:.2f}; "
+                  "the hold draws more than the continuous rating)")
+        reason += (f"; retracing the path just driven (at most {limit:.2f} rad of wheel travel)"
+                   if not why_not else f"; NOT moving ({why_not}): operator, move the rover "
+                   "to flatter ground")
+        a = self.alarm = dict(
+            state="retreat" if not why_not else "alarm", parked=True, t=0.0, travel=0.0,
+            limit=limit, t_ground=0.0, t_quiet=0.0, joints=hot, reason=reason,
+            dirs=dict(seg["dirs"]) if seg else {}, steer=dict(seg["steer"]) if seg else {})
+        self.alarm_events.append(("parked_hot", reason))
+        for j in hot:
+            g.clear(j, "parked supervisor took over")
+        return a
 
     def _track_driven(self, setpoints, velocities, drives, dt):
         """Net wheel travel (rad, mean over the drive wheels) along the current drive
@@ -206,6 +247,11 @@ class WheelController:
                 acc += math.copysign(1.0, c) * velocities[j]
                 n += 1
         self.driven = self.driven + acc / n * dt if (moving and n) else 0.0
+        if moving:
+            big = max(abs(setpoints.get(j, 0.0)) for j in drives)
+            self.seg = dict(driven=self.driven,
+                            dirs={j: setpoints.get(j, 0.0) / big for j in drives},
+                            steer={j: v for j, v in setpoints.items() if j.endswith("_steer")})
 
     def _overload_response(self, setpoints, velocities, dt):
         """Drive overload -> alarm, then (if configured) retreat and hold. -> setpoints."""
@@ -216,6 +262,10 @@ class WheelController:
         a = self.alarm
         if a is None:
             self._track_driven(setpoints, velocities, drives, dt)
+            if not over:
+                hot = [j for j in getattr(g, "hot_holds", lambda: [])() if j in drives]
+                if hot:
+                    a = self._parked_alarm(hot, drives)
         if a is None and over:
             limit = rc.max_travel if rc is not None else 0.0
             if rc is not None and rc.cap_to_driven:
@@ -241,6 +291,18 @@ class WheelController:
             return setpoints
         a["t"] += dt
         sp = dict(setpoints)
+        if a.get("parked"):
+            moving_cmd = any(abs(setpoints.get(j, 0.0)) >= g.config(j).move_min
+                             for j in drives)
+            if moving_cmd:
+                # a drive command arrived (also mid-retrace): the operator / planner has
+                # taken over
+                self.alarm_events.append(("clear", "parked-hold alarm acknowledged by a "
+                                                   "drive command; control handed back"))
+                self.alarm = None
+                return setpoints
+            if a["state"] == "alarm":        # cannot retrace: hold as the PID does
+                return sp
         if a["state"] == "alarm":            # no retreat configured: alarm until stopped
             quiet = all(abs(setpoints.get(j, 0.0)) < g.config(j).move_min for j in drives)
             a["t_quiet"] = a["t_quiet"] + dt if quiet else 0.0
@@ -248,6 +310,8 @@ class WheelController:
                 self.alarm_events.append(("clear", "drive overload alarm cleared (stopped)"))
                 self.alarm = None
             return sp
+        if a.get("parked"):
+            rc = self.park_retrace
         sp.update(a["steer"])                 # steering held where it was
         if a["state"] == "retreat":
             for j in drives:
@@ -271,11 +335,18 @@ class WheelController:
                 why = "a wheel stalled while backing down"
             if why:
                 a["state"], a["t_quiet"] = "hold", 0.0
+                if a.get("parked") and self.seg is not None:
+                    # that ground is used up: a second alarm must not retrace it again
+                    self.seg["driven"] = max(0.0, self.seg["driven"] - a["travel"])
                 self.alarm_events.append(("hold", f"retreat ended ({why}); holding until "
-                                                  "the drive command is stopped"))
+                                                  + ("a drive command takes over (operator)"
+                                                     if a.get("parked") else
+                                                     "the drive command is stopped")))
         if a["state"] == "hold":
             for j in drives:
                 sp[j] = 0.0
+            if a.get("parked"):
+                return sp                    # cleared only by a drive command (above)
             quiet = all(abs(setpoints.get(j, 0.0)) < g.config(j).move_min for j in drives)
             a["t_quiet"] = a["t_quiet"] + dt if quiet else 0.0
             if a["t_quiet"] >= rc.release_time:

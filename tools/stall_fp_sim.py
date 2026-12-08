@@ -31,7 +31,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
                                 "mobility_core"))
 from mobility_core import JointPlant, MotorParams, PIDGains, PlantParams  # noqa: E402
 from mobility_core.controller import RetreatConfig, WheelController  # noqa: E402
-from mobility_core.dynamic import MotorElec, StallGuard  # noqa: E402
+from mobility_core.dynamic import CbfConfig, CbfFilter, MotorElec, StallGuard  # noqa: E402
+
+METHOD = {"name": "stall", "retreat": True}
 
 DT = 0.01
 M, R_W, G = 107.5, 0.15, 9.80665
@@ -101,10 +103,21 @@ def run_case(c, verbose=False, trace=None):
     rng = random.Random(c["seed"])
     real = MotorParams(gear_ratio=50.0, v_bus=c["v_bus"], resistance=0.5 * c["r_scale"])
     plant = JointPlant(real, PlantParams(J_EFF, 0.5, 2.0))
-    guard = StallGuard({"fl_drive": MotorElec(gear_ratio=50.0)})        # nominal numbers
+    if METHOD["name"] == "cbf":
+        # nominal speed model, as the autotuner would identify it: b0 = K/tau, a = 1/tau
+        nom = MotorParams(gear_ratio=50.0)
+        b0 = nom.kt * 50.0 * nom.v_bus / (nom.resistance * J_EFF)
+        a = (nom.kt * nom.ke * 50.0 ** 2 / nom.resistance + 0.5) / J_EFF
+        cfg = dict(METHOD.get("cfg", {}))
+        b0 *= cfg.pop("b0_scale", 1.0)        # deliberately wrong model (robustness sweep)
+        a *= cfg.pop("a_scale", 1.0)
+        guard = CbfFilter({"fl_drive": MotorElec(gear_ratio=50.0)},
+                          CbfConfig(b0=b0, a=a, **cfg))
+    else:
+        guard = StallGuard({"fl_drive": MotorElec(gear_ratio=50.0)})    # nominal numbers
     gains = DRIVE_20HZ if c["hold"] > 1 else DRIVE
     ctl = WheelController(["fl"], PIDGains(kp=3), PIDGains(**vars(gains)), stall_guard=guard,
-                          retreat=RetreatConfig())
+                          retreat=RetreatConfig() if METHOD["retreat"] else None)
     if c["normal"]:
         prof = profile_cmd(c["kind"], rng, c["v"])
         if c["kind"] == "climb" and c["slope"] >= 20.0:
@@ -160,12 +173,16 @@ def run_case(c, verbose=False, trace=None):
         pos_prev = plant.pos
         st = guard.j["fl_drive"]
         res["states"].add(st.state)
+        res.setdefault("cause", None)
+        if res["alarm_t"] is None and st.state != "ok":
+            res["cause"] = st.state
         res["heat_max"] = max(res["heat_max"], st.heat)
         res["x_max"] = max(res["x_max"], x)
         if ctl.alarm is not None and res["alarm_t"] is None:
             res["alarm_t"], res["alarm_x"] = t, x
+            res["heat_alarm"] = st.heat
         if not c["normal"] and res["alarm_t"] is not None and ctl.alarm and \
-                ctl.alarm["state"] == "hold":
+                ctl.alarm["state"] in ("hold", "alarm"):
             segs[k_seg] = (segs[k_seg][0], 0.0, True)      # the planner stops
         if ctl.alarm is None or ctl.alarm["state"] != "retreat":
             pass
@@ -182,7 +199,8 @@ def run_case(c, verbose=False, trace=None):
 
 
 def _job(args):
-    i, normal, seed = args
+    i, normal, seed, method = args
+    METHOD.update(method)
     rng = random.Random(seed)
     c = make_case(rng, normal)
     r = run_case(c)
@@ -196,9 +214,15 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--seed", type=int, default=1000, help="first seed (fresh seeds: change it)")
+    ap.add_argument("--method", choices=["stall", "cbf"], default="stall",
+                    help="stall guard (modes) or the CBF safety filter (dynamic/cbf.py)")
+    ap.add_argument("--no-retreat", action="store_true", help="alarm only (planner stops)")
+    ap.add_argument("--cfg", default="", help="CbfConfig overrides, e.g. alpha_r=2,w_back=0.3")
     a = ap.parse_args()
-    jobs = [(i, True, a.seed + i) for i in range(a.n)] + \
-           [(i, False, a.seed + 900000 + i) for i in range(a.tp)]
+    meth = {"name": a.method, "retreat": not a.no_retreat and a.method == "stall",
+            "cfg": {k: float(v) for k, v in (kv.split("=") for kv in a.cfg.split(",") if kv)}}
+    jobs = [(i, True, a.seed + i, meth) for i in range(a.n)] + \
+           [(i, False, a.seed + 900000 + i, meth) for i in range(a.tp)]
     with Pool(a.jobs) as pool:
         out = pool.map(_job, jobs, chunksize=2)
     normal = [(c, r) for c, r in out if c["normal"]]
@@ -247,6 +271,25 @@ def main():
               f"max {back[-1]:.2f} m")
         print(f"   fastest backwards (whole run): median {vb[len(vb) // 2]:.2f} m/s, "
               f"max {vb[-1]:.2f} m/s")
+        for lab, sel in (("above stall torque", lambda c: c.get("slope") is None),
+                         ("steep climb 30-40", lambda c: c.get("slope") is not None)):
+            d = [(c, r) for c, r in det if sel(c)]
+            if not d:
+                continue
+            q = lambda v: f"median {v[len(v) // 2]:.2f}, p90 {v[int(len(v) * .9)]:.2f}, max {v[-1]:.2f}"
+            print(f"   [{lab}] n {len(d)}: t_alarm {q(sorted(r['alarm_t'] for _, r in d))}")
+            print(f"      rolled back before alarm m: {q(sorted(r['x_max'] - r['alarm_x'] for _, r in d))}")
+            print(f"      heat at alarm: {q(sorted(r.get('heat_alarm', 0) for _, r in d))}")
+        hm = sorted(r["heat_max"] for _, r in det)
+        print(f"   heat max (1 = continuous rating): median {hm[len(hm) // 2]:.2f}, "
+              f"max {hm[-1]:.2f}")
+        causes = {}
+        for _, r in det:
+            causes[r.get("cause")] = causes.get(r.get("cause"), 0) + 1
+        print(f"   first cause: {causes}")
+    hn = sorted(r["heat_max"] for c, r in normal if c["extra"] not in ("wall", "curb"))
+    if hn:
+        print(f"   normal driving heat max: median {hn[len(hn) // 2]:.2f}, max {hn[-1]:.2f}")
     for c, r in [(c, r) for c, r in over if r["alarm_t"] is None][:10]:
         print(f"   MISSED: slope {c.get('slope')} load {c.get('load')} v {c['v']:.2f} "
               f"Vbus {c['v_bus']:.1f} Rx{c['r_scale']:.2f} heat max {r['heat_max']:.2f} "

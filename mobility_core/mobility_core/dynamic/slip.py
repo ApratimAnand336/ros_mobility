@@ -93,7 +93,7 @@ class SlipDetector:
         self.latch_t = 0.0
         self.out = dict(wheel={s.name: False for s in self.st}, vehicle=False, any=False,
                         stuck=False, v_ref=(0.0, 0.0), v_wheels=(0.0, 0.0), resid={},
-                        accel_mismatch=0.0, ratio={})
+                        accel_mismatch=0.0, ratio={}, ground={})
 
     def update(self, dt, wheel_speed, steer, gyro=None, accel=None, g=None, v_cmd=None):
         """wheel_speed {name: rad/s}, steer {name: rad}; gyro, accel (specific force) and g
@@ -160,13 +160,14 @@ class SlipDetector:
         else:
             self.v_ref = v_now.copy()
         # slip ratio per wheel along its rolling direction, vs the reference speed
-        ratio = {}
+        ratio, ground = {}, {}
         vr = float(np.hypot(*self.v_ref))
         for s in self.st:
             d = np.array([math.cos(steer[s.name]), math.sin(steer[s.name])])
             # rigid-body ground speed at this wheel from v_ref (wz from the wheel fit)
-            ground = self.v_ref + wz * np.array([-s.y, s.x])
-            ratio[s.name] = (wheel_speed[s.name] * self.r - float(ground @ d)) / max(vr, 0.1)
+            ground_v = self.v_ref + wz * np.array([-s.y, s.x])
+            ground[s.name] = float(ground_v @ d)       # m/s along the rolling direction
+            ratio[s.name] = (wheel_speed[s.name] * self.r - ground[s.name]) / max(vr, 0.1)
         # stuck: driven, but the body does not progress along the wheels' direction
         driven = (abs(v_cmd) if v_cmd is not None else speed) > c.stuck_cmd and \
             speed > c.stuck_cmd
@@ -180,5 +181,5 @@ class SlipDetector:
         self.out = dict(wheel=flags, vehicle=veh, any=veh or any(flags.values()) or self.stuck,
                         stuck=self.stuck, v_ref=tuple(self.v_ref),
                         v_wheels=(vx, vy), resid=res_out, accel_mismatch=mismatch,
-                        ratio=ratio)
+                        ratio=ratio, ground=ground)
         return self.out

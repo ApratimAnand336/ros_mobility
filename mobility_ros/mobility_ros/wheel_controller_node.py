@@ -88,7 +88,8 @@ class WheelControllerNode(Node):
                                    controllers=self.adrc_joints,
                                    observers=observers, drive_observer_common=drive_obs,
                                    stall_guard=self._stall_guard(),
-                                   retreat=self._retreat_cfg())
+                                   retreat=self._retreat_cfg(),
+                                   park_retrace=self._park_retrace_cfg())
 
         self.setpoints, self.sp_time, self.sp_rates = {}, None, {}
         self.pos, self.vel = {}, {}
@@ -154,10 +155,49 @@ class WheelControllerNode(Node):
                 f"stall guard ON for {kind}: {me.v_bus} V, {me.resistance} ohm, gear "
                 f"{me.gear_ratio}; i_cont {ck.i_cont} A, i_peak {ck.i_peak} A, tau_th "
                 f"{ck.tau_th} s, blocked {ck.i_blocked} A, hold_policy {ck.hold_policy}")
-        guard = StallGuard(motors, cfgs=cfgs)
+        self.stall_method = str(p("stall.method", "guard"))
+        if self.stall_method == "cbf":
+            guard = self._cbf_filter(motors)
+        else:
+            guard = StallGuard(motors, cfgs=cfgs)
         self.stall_pub = self.create_publisher(String, "/mobility/stall", 10)
-        self.create_timer(0.2, self._publish_stall)
+        self.create_timer(1.0 / max(0.5, float(self._param("stall.report_rate", 5.0))), self._publish_stall)
         return guard
+
+    def _cbf_filter(self, motors):
+        """stall.method: cbf (PROTOTYPE, branch cbf-filter; mobility_core/dynamic/cbf.py,
+        docs/DYNAMIC_PID.md section 10): a control-barrier-function safety filter in place
+        of the stall guard's modes. Heat barrier on every joint (soft), roll-away barrier
+        on the drives (hard); one "cannot progress" report (/mobility/stall), no retreat,
+        probe or retry (planner decisions). Ratings stall.{i_cont,i_peak,tau_th,move_min,
+        err_min} (+ stall.drive.* / stall.steer.*); stall.cbf.* for the rest. The drive
+        speed model b0 = K/tau, tau as the autotuner identified it (default: eso.drive.*)."""
+        from mobility_core.dynamic import CbfConfig, CbfFilter
+        p = self._param
+        names = [f.name for f in dataclasses.fields(CbfConfig)]
+        base = CbfConfig()
+        cfgs = {}
+        for kind in ("drive", "steer"):
+            vals = {}
+            for n in names:
+                d = getattr(base, n)
+                v = p(f"stall.cbf.{n}", p(f"stall.{kind}.{n}", p(f"stall.{n}", d)))
+                vals[n] = type(d)(v)
+            if kind == "drive":
+                tau = float(p("stall.cbf.drive_tau", p("eso.drive.tau", 0.11)))
+                vals["b0"] = float(p("stall.cbf.drive_b0", p("eso.drive.b0", 110.0)))
+                vals["a"] = 1.0 / max(1e-3, tau)
+            else:
+                vals["rollaway"] = False
+            ck = CbfConfig(**vals)
+            for w in self.geo.names:
+                cfgs[f"{w}_{kind}"] = ck
+            self.get_logger().warn(
+                f"stall: CBF safety filter (prototype) for {kind}: i_cont {ck.i_cont} A, "
+                f"i_peak {ck.i_peak} A, tau_th {ck.tau_th} s"
+                + (f", roll-away b0 {ck.b0:g} a {ck.a:.2f} alpha {ck.alpha_r:g} w_back "
+                   f"{ck.w_back:g}" if ck.rollaway else ""))
+        return CbfFilter(motors, cfgs=cfgs)
 
     def _retreat_cfg(self):
         """stall.retreat.enabled (default FALSE, 2026-12-05: the retreat cannot see what is
@@ -169,6 +209,8 @@ class WheelControllerNode(Node):
         if not getattr(self, "stall_on", False):
             return None
         p = self._param
+        if getattr(self, "stall_method", "guard") == "cbf":
+            return None                     # CBF: decisions (retreat) belong to the planner
         if not bool(p("stall.retreat.enabled", False)):
             self.get_logger().warn("stall guard: retreat OFF (overload raises the alarm only)")
             return None
@@ -182,21 +224,46 @@ class WheelControllerNode(Node):
                                f"{rc.max_time:.0f} s")
         return rc
 
+    def _park_retrace_cfg(self):
+        """stall.park_retrace.enabled (default true with the guard on; 2026-12-05, the
+        user's call: nothing else can save a parked rover whose hold is overheating on a
+        slope): alarm the operator, then retrace the path just driven, never further than
+        the ground just crossed and only downhill, at stall.retreat.speed, until the load
+        drops; then hold until a drive command takes over. Off: alarm only."""
+        from mobility_core.controller import RetreatConfig
+        if not getattr(self, "stall_on", False):
+            return None
+        p = self._param
+        if not bool(p("stall.park_retrace.enabled", True)):
+            self.get_logger().warn("stall: parked-hold supervisor alarms only (no retrace)")
+            return None
+        r = self.geo.wheel_radius
+        return RetreatConfig(speed=float(p("stall.retreat.speed", 0.1)) / r,
+                             max_travel=float(p("stall.retreat.max_distance", 2.0)) / r,
+                             max_time=float(p("stall.retreat.max_time", 20.0)))
+
     def _publish_stall(self):
         # Reporting only: it must never take the control loop down with it.
         try:
             g = self.ctl.guard
             if g is None:
                 return
+            recent = getattr(self, "_stall_recent", [])
             for t, j, a, b, why in g.pop_events():
                 msg = f"stall guard {j}: {a} -> {b} ({why})"
+                recent = (recent + [f"t{t:.1f} {j}: {why}" if a == b else
+                                    f"t{t:.1f} {j}: {a} -> {b} ({why})"])[-8:]
                 # rclpy needs one severity per call site: two separate calls
                 if b in ("probe", "blocked", "hold_hot"):
                     self.get_logger().warn(msg)
                 else:
                     self.get_logger().info(msg)
             for kind, msg in self.ctl.alarm_events:
-                if kind == "overload":
+                if kind == "parked_hot":
+                    self.get_logger().error(
+                        f"PARKED ON A SLOPE, MOTORS OVERHEATING: {msg}. Operator / planner: "
+                        "move the rover to flatter ground; a drive command takes over.")
+                elif kind == "overload":
                     self.get_logger().error(
                         f"DRIVE OVERLOAD: {msg}. Planner: flag this path and choose another; "
                         "do not re-attempt this climb (README, 'Caution: slopes the motors "
@@ -204,13 +271,16 @@ class WheelControllerNode(Node):
                 else:
                     self.get_logger().warn(f"drive overload: {msg}")
             self.ctl.alarm_events.clear()
+            self._stall_recent = recent
             a = self.ctl.alarm
             alarm = None if a is None else {
+                "kind": "parked_hot" if a.get("parked") else "overload",
                 "state": a["state"], "reason": a["reason"], "joints": a["joints"],
                 "t": round(a["t"], 2), "retreat_travel_m": round(
                     a["travel"] * self.geo.wheel_radius, 2)}
             self.stall_pub.publish(String(data=json.dumps(
-                {"overload": alarm, "blocked": g.blocked(), "joints": g.status()})))
+                {"overload": alarm, "blocked": g.blocked(), "joints": g.status(),
+                 "events": recent})))
         except Exception as e:      # noqa: BLE001
             self.get_logger().error(f"stall guard report failed: {e}",
                                     throttle_duration_sec=5.0)
@@ -355,7 +425,16 @@ class WheelControllerNode(Node):
         if self.setpoints:
             v_cmd = max(abs(self.setpoints.get(f"{w}_drive", 0.0)) for w in names) \
                 * self.geo.wheel_radius
-        self.slip_out = self.slip.update(dt, ws, st, gyro=gyro, accel=accel, g=g, v_cmd=v_cmd)
+        self.slip_out = o = self.slip.update(dt, ws, st, gyro=gyro, accel=accel, g=g,
+                                             v_cmd=v_cmd)
+        # Into the controller: a spinning wheel is not a stalled one (stall guard), and the
+        # CBF filter's traction rule needs the ground speed under each wheel.
+        self.ctl.slipping = {f"{w}_drive": bool(o["wheel"].get(w) or o["vehicle"])
+                             for w in names}
+        guard = getattr(self.ctl, "guard", None)
+        if guard is not None and hasattr(guard, "set_ground") and o.get("ground"):
+            r = self.geo.wheel_radius
+            guard.set_ground({f"{w}_drive": v / r for w, v in o["ground"].items()})
 
     def _publish_slip(self):
         o = self.slip_out
@@ -366,7 +445,8 @@ class WheelControllerNode(Node):
             "wheel": o["wheel"], "v_ref": list(o["v_ref"]), "v_wheels": list(o["v_wheels"]),
             "accel_mismatch": o["accel_mismatch"],
             "resid": {k: round(v, 4) for k, v in o["resid"].items()},
-            "ratio": {k: round(v, 3) for k, v in o["ratio"].items()}})))
+            "ratio": {k: round(v, 3) for k, v in o["ratio"].items()},
+            "ground": {k: round(v, 3) for k, v in o.get("ground", {}).items()}})))
 
     @property
     def slipping(self):
@@ -521,6 +601,19 @@ class WheelControllerNode(Node):
     def on_feedback(self, pos, vel, present, st, _msg):
         self.pos.update(pos)
         self.vel.update(vel)
+        # Motor current sensors (WheelFeedback steer_current / drive_current, A; NaN = none):
+        # the CBF filter's heat rule uses them instead of its estimate while they are fresh.
+        guard = getattr(self.ctl, "guard", None)
+        mods = getattr(_msg, "modules", None)
+        if mods and guard is not None and hasattr(guard, "set_measured"):
+            cur = {}
+            for m in mods:
+                for kind in ("steer", "drive"):
+                    a = getattr(m, f"{kind}_current", float("nan"))
+                    if math.isfinite(a):
+                        cur[f"{m.wheel}_{kind}"] = a
+            if cur:
+                guard.set_measured(cur)
         now = self.get_clock().now()
         for j in present:
             self.fb_time[j] = now

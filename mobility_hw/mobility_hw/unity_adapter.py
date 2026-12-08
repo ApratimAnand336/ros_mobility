@@ -24,10 +24,18 @@ physics on its own clock: it publishes a state, then waits. For every state this
   4. replies on /unity/step_cmd (Float64MultiArray [t_state, duration, steer x4, drive x4]):
      "from the state at t_state, apply this u for duration s, then report again".
 The duration runs to the next emulator event (sample, arrival, command), at most max_step.
+Emulated motor current sensor (lockstep only, current_sim.enabled, default off): every
+link sample also carries each motor's current as the boards would measure it,
+  i = (u V - ke G w) / R   with the PLANT's motor numbers (steer_motor / drive_motor here,
+  which must match MobilityBridge's), the duty the driver applied and the true joint speed,
+then (1 + scale_err) i + offset_err + N(0, noise), rounded to quant. It goes out in
+WheelFeedback like the real rover's sensor, so the controller can be given a deliberately
+different motor model and still see the true current. docs/DYNAMIC_PID.md section 11.
 With every link.* at 0 the link is exactly zero: frame rate and ROS-TCP timing no longer
 reach the loop at all, only the emulated link does.
 """
 import math
+import random
 import time
 
 from builtin_interfaces.msg import Time
@@ -123,6 +131,19 @@ class UnityAdapter(AdapterBase):
         self.emu = LinkEmulator(self.link_cfg, self.geo.steer_joints, self.geo.drive_joints,
                                 tol=0.5 * self.physics_dt)
         self.max_step = float(C.param(self, "max_step", 0.01))
+        cs = {k: v.value for k, v in self.get_parameters_by_prefix("current_sim").items()}
+        self.cur_sim = bool(cs.get("enabled", False))
+        self.cur_noise = float(cs.get("noise", 1.0))
+        self.cur_off_err = float(cs.get("offset_err", 0.0))
+        self.cur_scale_err = float(cs.get("scale_err", 0.0))
+        self.cur_quant = float(cs.get("quant", 0.05))
+        self.cur_rng = random.Random(int(cs.get("seed", 7)))
+        self.cur_at = {}                 # sample time -> {joint: A}
+        if self.cur_sim:
+            self.get_logger().info(
+                f"emulated current sensor: noise {self.cur_noise:g} A, offset error "
+                f"{self.cur_off_err:g} A, scale error {self.cur_scale_err:+g}, quant "
+                f"{self.cur_quant:g} A; plant steer {self.steer_motor}, drive {self.drive_motor}")
         self.reply_timeout = float(C.param(self, "reply_timeout", 0.2))     # wall s
         self.step_pub = self.create_publisher(
             Float64MultiArray, C.param(self, "step_topic", "/unity/step_cmd"), 10)
@@ -186,13 +207,24 @@ class UnityAdapter(AdapterBase):
                 else:
                     dpos[m.canonical] = m.rate_to_canonical(msg.position[i])
             self.src_time[m.canonical] = wall
+        n0 = self.emu.stats["samples"]
         self.emu.on_state(t, pos, vel, dpos)
+        if self.cur_sim and self.emu.stats["samples"] != n0:
+            self.cur_at[round(t, 6)] = self._sensed_currents(t, vel)
+            if len(self.cur_at) > 200:
+                for k in sorted(self.cur_at)[:-100]:
+                    del self.cur_at[k]
         stamp = msg.header.stamp
         for s in self.emu.due_feedback(t):
             names = [j for j in self.geo.joints if j in s.pos or j in s.vel]
             # stamp = arrival (the controller echoes it); sample_time = when the emulated
             # link sampled it, so the link delay is visible in the message.
             self.mark_new(names)
+            cur = self.cur_at.pop(round(s.t_sample, 6), None) if self.cur_sim else None
+            if cur:
+                wall_now = self.get_clock().now()
+                for j, a in cur.items():
+                    self.set_current(j, a, wall_now)
             self.publish_feedback(stamp, names, s.pos, s.vel,
                                   sample_time=_time_msg(s.t_sample))
             self.pending += 1
@@ -203,6 +235,22 @@ class UnityAdapter(AdapterBase):
                 return
             self.pending = 0
         self._reply()
+
+    def _sensed_currents(self, t, vel):
+        u = self.emu.applied(t)
+        out = {}
+        for j in self.geo.joints:
+            if j not in vel:
+                continue
+            m = self.steer_motor if j.endswith("_steer") else self.drive_motor
+            uj = max(-1.0, min(1.0, u.get(j, 0.0)))
+            i = (uj * m.v_bus - m.ke * m.gear_ratio * vel[j]) / m.resistance
+            i = (1.0 + self.cur_scale_err) * i + self.cur_off_err + \
+                self.cur_rng.gauss(0.0, self.cur_noise)
+            if self.cur_quant > 0.0:
+                i = round(i / self.cur_quant) * self.cur_quant
+            out[j] = i
+        return out
 
     def _on_effort(self, msg):
         super()._on_effort(msg)

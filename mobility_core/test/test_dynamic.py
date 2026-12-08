@@ -72,7 +72,9 @@ def test_slip_freezes_the_correction():
         est.update(0.01, *_imu(0.0), v_body=(0.0, 0.0))
     for _ in range(200):                        # bogus accel while flagged slipping
         est.update(0.01, (0, 0, 0), (3.0, 0, G), v_body=(0.0, 0.0), slipping=True)
-    assert est.trust == 0.0 and abs(est.g[0]) < 1e-6
+    # frozen, apart from the first samples of the change (the still-rover re-levelling,
+    # SlopeEstimatorConfig.still_*, needs |f| steady near G: a slide breaks that at once)
+    assert est.trust == 0.0 and abs(est.g[0]) < 0.05
 
 
 # -- slope feedforward ------------------------------------------------------
@@ -601,3 +603,248 @@ def test_braking_side_never_limited():
         lims = g.update(0.01, {"fl_drive": 0.5}, {"fl_drive": -3.0}, {"fl_drive": True},
                         direction={"fl_drive": 1})
     assert lims["fl_drive"][1] == 1.0         # the forward (braking) side is open
+
+
+# -- CBF safety filter (prototype, dynamic/cbf.py) ----------------------------------------
+def test_cbf_heat_limit_is_peak_cold_and_continuous_at_budget():
+    from mobility_core.dynamic import CbfConfig, CbfFilter
+    c = CbfConfig()
+    assert abs(CbfFilter.heat_limit(c, 0.0) - c.i_peak) < 1e-9
+    assert abs(CbfFilter.heat_limit(c, 1.0) - c.i_cont) < 1e-9
+    assert CbfFilter.heat_limit(c, 1.05) < c.i_cont          # over budget: cools down
+    lims = [CbfFilter.heat_limit(c, h / 10) for h in range(11)]
+    assert all(a > b for a, b in zip(lims, lims[1:]))        # smooth, falling
+
+
+def test_cbf_window_contains_zero_and_parked_is_free():
+    from mobility_core.dynamic import CbfFilter, MotorElec
+    f = CbfFilter({"fl_drive": MotorElec()})
+    w = f.update(0.01, {"fl_drive": 0.0}, {"fl_drive": 0.0}, {"fl_drive": False})
+    assert w["fl_drive"] == (-1.0, 1.0)
+    for _ in range(50):
+        w = f.update(0.01, {"fl_drive": 0.5}, {"fl_drive": 3.0}, {"fl_drive": True},
+                     direction={"fl_drive": 1}, targets={"fl_drive": 3.0})
+    lo, hi = w["fl_drive"]
+    assert lo <= 0.0 <= hi < 1.0
+
+
+def test_cbf_rollaway_lifts_the_push_beyond_the_heat_window_and_reports():
+    from mobility_core.dynamic import CbfFilter, MotorElec
+    f = CbfFilter({"fl_drive": MotorElec()})
+    f.j["fl_drive"].heat = 1.1                # hot motor: the heat window is narrow
+    u = 0.3
+    for _ in range(60):                       # asked forward, rolling back at 2 rad/s
+        f.update(0.01, {"fl_drive": u}, {"fl_drive": -2.0}, {"fl_drive": True},
+                 direction={"fl_drive": 1}, targets={"fl_drive": 2.0})
+        g = f.j["fl_drive"]
+        u = f.post("fl_drive", min(0.3, g.hi))
+    assert u > g.hi                           # the hard rule beat the soft one
+    assert f.overloaded() == ["fl_drive"] and g.state == "overload"
+    f.update(0.01, {"fl_drive": u}, {"fl_drive": 0.0}, {"fl_drive": False})
+    assert f.overloaded() == []               # the command stopped: report cleared
+
+
+def test_cbf_end_to_end_overload_and_no_alarm_on_climbable_slope():
+    import random
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    import stall_fp_sim as S
+    S.METHOD.update({"name": "cbf", "retreat": False, "cfg": {}})
+    base = dict(v_bus=24.0, r_scale=1.0, noise=0.0, ripple=0.0, hold=1, delay=0, seed=3,
+                extra="none")
+    r = S.run_case(dict(base, normal=False, kind="climb", v=2.0, slope=None, load=80.0))
+    assert r["alarm_t"] is not None and r["alarm_t"] < 2.0
+    r = S.run_case(dict(base, normal=False, kind="climb", v=2.0, slope=35.0))
+    assert r["alarm_t"] is not None and r["heat_alarm"] < 1.0
+    r = S.run_case(dict(base, normal=True, kind="stopgo", v=2.5, slope=20.0))
+    assert r["alarm_t"] is None
+    S.METHOD.update({"name": "stall", "retreat": True, "cfg": {}})
+
+
+# -- parked supervisor: a hold that overheats on a slope -------------------------------
+def _park_run(method, up=True, T=120.0, retrace=True):
+    """Flat for x < 0.5 m, 30 deg beyond. Drive 2.5 m (up, or down from x 4 m), park."""
+    from mobility_core import JointPlant, MotorParams, PlantParams
+    from mobility_core.controller import RetreatConfig, WheelController
+    from mobility_core.dynamic import CbfConfig, CbfFilter, MotorElec, StallGuard
+    m = MotorParams(gear_ratio=50.0)
+    J = 0.3 + 107.5 / 4 * 0.15 ** 2
+    p = JointPlant(m, PlantParams(J, 0.5, 2.0))
+    me = MotorElec.from_motor_params(m)
+    if method == "cbf":
+        b0 = m.kt * 50 * m.v_bus / (m.resistance * J)
+        a = (m.kt * m.ke * 2500 / m.resistance + 0.5) / J
+        g = CbfFilter({"fl_drive": me}, CbfConfig(b0=b0, a=a))
+    else:
+        g = StallGuard({"fl_drive": me})
+    ctl = WheelController(["fl"], PIDGains(kp=3),
+                          PIDGains(kp=0.3, ki=1.0, kv=0.0625, ks=0.03, i_limit=0.5,
+                                   hold_i_limit=0.3), stall_guard=g,
+                          park_retrace=RetreatConfig() if retrace else None)
+    x = 0.0 if up else 4.0
+    v = 2.0 if up else -2.0
+    t_drive = 2.5 / 0.3
+    out = dict(x_min=x, x_max=x, events=[], states=set(), heat_max=0.0)
+    for k in range(int(T / 0.01)):
+        t = k * 0.01
+        sp = v if t < t_drive else 0.0
+        u = ctl.update({"fl_steer": 0.0, "fl_drive": sp}, {"fl_steer": 0.0},
+                       {"fl_steer": 0.0, "fl_drive": p.vel}, 0.01)["fl_drive"]
+        load = 0.0 if x < 0.5 else 107.5 / 4 * 9.80665 * 0.15 * 0.5
+        x0 = p.pos
+        for _ in range(10):
+            p.step(u, 0.001, load_torque=-load)
+        x += (p.pos - x0) * 0.15
+        out["x_min"], out["x_max"] = min(out["x_min"], x), max(out["x_max"], x)
+        out["events"] += ctl.alarm_events
+        ctl.alarm_events = []
+        out["heat_max"] = max(out["heat_max"], g.j["fl_drive"].heat)
+        if ctl.alarm is not None:
+            out["states"].add(ctl.alarm["state"])
+    out["x_end"], out["alarm"] = x, ctl.alarm
+    return out
+
+
+def test_parked_hot_hold_alarms_and_retraces_down_to_flat_ground():
+    for method in ("cbf", "guard"):
+        r = _park_run(method)
+        kinds = [k for k, _ in r["events"]]
+        assert "parked_hot" in kinds, method
+        assert "retreat" in r["states"], method
+        assert 0.0 <= r["x_end"] < 0.7, (method, r["x_end"])       # back on the flat
+        assert r["alarm"] is not None and r["alarm"]["state"] == "hold"   # operator acks
+
+
+def test_parked_hot_hold_after_driving_down_alarms_but_does_not_climb():
+    r = _park_run("cbf", up=False)
+    kinds = [k for k, _ in r["events"]]
+    assert "parked_hot" in kinds
+    assert "retreat" not in r["states"]
+    assert r["x_max"] <= 4.0 + 1e-6                 # never drove back up
+    assert any("uphill" in m for k, m in r["events"] if k == "parked_hot")
+
+
+def test_parked_hot_hold_alarm_only_when_retrace_off():
+    r = _park_run("cbf", retrace=False)
+    assert any(k == "parked_hot" for k, _ in r["events"])
+    assert "retreat" not in r["states"] and r["x_end"] > 2.0
+
+
+# -- CBF filter: measured current and traction (DYNAMIC_PID.md section 11) ------------------
+def _cbf_drive(**kw):
+    from mobility_core.dynamic import CbfConfig, CbfFilter, MotorElec
+    return CbfFilter({"fl_drive": MotorElec()}, CbfConfig(**kw))
+
+
+def _step(f, u=0.3, w=5.0, move=True, s=1, tgt=5.0, n=1, dt=0.01, meas=None, ground=None):
+    out = None
+    for _ in range(n):
+        if meas is not None:
+            f.set_measured({"fl_drive": meas})
+        if ground is not None:
+            f.set_ground({"fl_drive": ground})
+        out = f.update(dt, {"fl_drive": u}, {"fl_drive": w}, {"fl_drive": move},
+                       direction={"fl_drive": s}, targets={"fl_drive": tgt})
+        u = f.post("fl_drive", u) if move else u
+    return out
+
+
+def test_cbf_heat_follows_the_sensor_not_the_model_and_falls_back_when_stale():
+    f = _cbf_drive()
+    # The model thinks ~0 A (duty matches back-EMF), the sensor reads 20 A: heat follows 20 A.
+    u0 = 0.03 * 50 * 5.0 / 24.0
+    _step(f, u=u0, w=5.0, n=1000, meas=20.0)
+    g = f.j["fl_drive"]
+    assert g.src == "sensor" and abs(g.i_meas_f - 20.0) < 0.5
+    assert g.heat > 0.5                      # (20/10)^2 = 4 is the steady state
+    h = g.heat
+    _step(f, u=u0, w=5.0, n=1000)            # no new readings: stale -> the model (~0 A)
+    assert g.src == "model" and g.heat < h
+
+
+def test_cbf_sensor_noise_is_filtered_before_heating():
+    import random
+    rng = random.Random(1)
+    f = _cbf_drive()
+    for _ in range(3000):                    # true 0 A, 1 A noise, 30 s
+        _step(f, u=0.0, w=0.0, move=False, meas=rng.gauss(0.0, 1.0))
+    # unfiltered, (1 A)^2 noise would read as heat 0.01 / 10 A^2 ... and much more on the
+    # steering's 2.5 A rating; filtered it stays far below
+    assert f.j["fl_drive"].heat < 0.003
+
+
+def test_cbf_reports_sensor_model_mismatch_and_learns_the_ratio():
+    f = _cbf_drive()
+    u = 0.5
+    w = 5.0
+    est = (u * 24.0 - 0.03 * 50 * w) / 0.5        # 21 A
+    _step(f, u=u, w=w, n=800, meas=2.0 * est)
+    g = f.j["fl_drive"]
+    assert g.mismatch and any("sensor" in e[4] for e in g.events)
+    assert 1.5 < g.k <= 2.0
+    # with k ~2 the duty window is narrower than the model alone would allow
+    lo, hi = g.lo, g.hi
+    f2 = _cbf_drive(use_measured=False)
+    f2.j["fl_drive"].heat = g.heat
+    lo2, hi2 = _step(f2, u=u, w=w)["fl_drive"]
+    assert hi < hi2
+
+
+def test_cbf_traction_cap_is_inactive_while_gripping_and_cuts_a_spinning_wheel():
+    f = _cbf_drive()
+    _step(f, u=0.3, w=5.0, n=200, ground=5.0)      # gripping: wheel = ground
+    g = f.j["fl_drive"]
+    steady = (5.0 * 5.0 - g.d_hat) / 80.0          # the push that holds this speed
+    assert g.u_t is not None and g.u_t > steady + 0.2 and not g.trac_bind
+    f = _cbf_drive()
+    _step(f, u=0.3, w=5.0, n=50, ground=5.0)
+    out = _step(f, u=0.9, w=15.0, n=100, ground=5.0)   # spinning 3x the ground speed
+    g = f.j["fl_drive"]
+    assert g.u_t == 0.0 and out["fl_drive"][1] == 0.0   # push cut to zero, never reversed
+    assert g.trac_bind
+
+
+def test_cbf_reports_slipping_cannot_hold_when_the_rover_slides_back():
+    f = _cbf_drive()
+    g = f.j["fl_drive"]
+    # rover sliding back (ground -1 rad/s) while asked forward, the wheel spinning forward
+    for _ in range(300):
+        f.set_ground({"fl_drive": -1.0})
+        f.update(0.01, {"fl_drive": 0.4}, {"fl_drive": 2.0}, {"fl_drive": True},
+                 direction={"fl_drive": 1}, targets={"fl_drive": 3.0})
+        u = f.post("fl_drive", min(0.4, g.hi))    # the PID is clamped to the window
+    assert g.trac_bind and u < 0.4             # the spin is cut
+    assert g.slip_hold and any("slipping, cannot hold" in e[4] for e in g.events)
+
+
+def test_slip_detector_reports_ground_speed_per_wheel():
+    from mobility_core.dynamic import SlipConfig, SlipDetector
+    st = [WheelStation("fl", 0.37, 0.22), WheelStation("fr", 0.37, -0.22),
+          WheelStation("bl", -0.37, 0.22), WheelStation("br", -0.37, -0.22)]
+    d = SlipDetector(st, 0.1, SlipConfig())
+    ws = {s.name: 5.0 for s in st}
+    o = d.update(0.01, ws, {s.name: 0.0 for s in st})
+    assert all(abs(o["ground"][s.name] - 0.5) < 1e-6 for s in st)
+
+
+def test_slope_estimate_recovers_from_bad_start_while_slip_flagged():
+    """A knock at the first sample tilts the gravity estimate; the slip detector (which
+    trusts that estimate) then flags slip. Standing still, the estimate must recover."""
+    import math
+    from mobility_core.dynamic.slope import SlopeEstimator, G
+    est = SlopeEstimator()
+    est.update(0.01, (0.0, 0.0, 0.0), (2.0, 0.0, 9.6), v_body=(0.0, 0.0))   # knocked start
+    assert abs(math.degrees(est.pitch_roll()[0])) > 8.0
+    import random
+    rnd = random.Random(3)
+    for _ in range(1500):                     # 15 s parked, level, Unity-like 1 m/s^2 jitter
+        f = tuple(x + rnd.gauss(0.0, 1.0) for x in (0.0, 0.0, G))
+        est.update(0.01, (0.0, 0.0, 0.0), f, v_body=(0.0, 0.0), slipping=True)
+    assert abs(math.degrees(est.pitch_roll()[0])) < 1.5
+    # moving and slipping: no correction (wheel speed says nothing about the body)
+    est2 = SlopeEstimator()
+    est2.update(0.01, (0.0, 0.0, 0.0), (2.0, 0.0, 9.6), v_body=(0.0, 0.0))
+    p0 = est2.pitch_roll()[0]
+    for _ in range(200):
+        est2.update(0.01, (0.0, 0.0, 0.0), (0.0, 0.0, G), v_body=(0.5, 0.0), slipping=True)
+    assert est2.pitch_roll()[0] == p0

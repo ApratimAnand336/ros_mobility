@@ -376,6 +376,12 @@ class StallGuard:
     def overloaded(self):
         return sorted(n for n, g in self.j.items() if g.state == OVERLOAD)
 
+    def hot_holds(self, heat_hold=0.9):
+        """Parked drives flagged hold_hot AND with the heat budget nearly spent (a hold
+        above i_cont alone is normal on a slope for a while): the parked supervisor's cue."""
+        return sorted(n for n, g in self.j.items()
+                      if g.state == HOLD_HOT and g.heat >= heat_hold)
+
     def clear(self, joint, why):
         """Back to ok (the controller took over, e.g. a retreat started)."""
         g = self.j[joint]

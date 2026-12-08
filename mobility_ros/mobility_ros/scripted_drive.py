@@ -95,6 +95,20 @@ SEQUENCES = {
         ("crab_on", "crab", 0.0, -0.4, 0.0, 30.0),            # over the top and down
         ("final_stop", "crab", 0.0, 0.0, 0.0, 3.0),
     ],
+    # Test bed (tools/testbed): straight through the sand lane (3-15 m, sandy rise at 9 m).
+    "sand": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("into_sand", "ackermann", 0.4, 0.0, 0.0, 40.0),
+        ("final_stop", "ackermann", 0.0, 0.0, 0.0, 3.0),
+    ],
+    # Test bed: climb onto the ramp and stay parked there for two minutes (parked-on-a-
+    # slope heat: the parked supervisor's alarm / retrace with low motor ratings).
+    "park_long": [
+        ("settle", "ackermann", 0.0, 0.0, 0.0, 3.0),
+        ("climb", "ackermann", 0.5, 0.0, 0.0, 12.0),
+        ("park", "ackermann", 0.0, 0.0, 0.0, 120.0, "hold"),
+        ("final_stop", "ackermann", 0.0, 0.0, 0.0, 3.0),
+    ],
 }
 
 

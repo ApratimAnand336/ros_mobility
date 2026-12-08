@@ -266,6 +266,14 @@ With `wheel_controller` `stall.enabled: true` (default **off**; branch `dynamic-
   current command. It has no perception of what is behind it, so on the rover any reverse
   motion should come from (or be approved by) the planner / rear perception; keep it off
   there. It is meant for the Unity tests.
+- **Parked on a slope, motors overheating (2026-12-05).** A parked hold cannot be cut
+  (the rover would roll). When a parked drive holds above its continuous rating with its
+  heat budget nearly spent, the rover raises an alarm (ERROR log "PARKED ON A SLOPE, MOTORS
+  OVERHEATING", the `mobility/drive_overload` diagnostic, `/mobility/stall` with
+  `kind: parked_hot`) and, if the way it last came was downhill, **retraces that path**
+  slowly (never further than it just drove, at most 2 m) until the load drops, then holds.
+  If retracing would climb, it does not move. The alarm stays until a drive command
+  arrives: the operator or planner must move the rover to flatter ground.
 - **What autonomy must do:** on an `overload` alarm, **flag that path segment as not
   climbable** and plan around it. Do not re-attempt the same climb: the motors are hot,
   and the next attempt will fail sooner. A dedicated stress signal for the planner may be

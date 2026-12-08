@@ -21,6 +21,12 @@ Actuation (u in [-1, 1] -> /drive_command, can_interfaces/DriveCommand):
   arrays in command_order (mobility_can sends index i to node [FR, FL, BR, BL][i]).
   Zero commands on e-stop, controller silence (effort_timeout) and shutdown.
 
+Motor current (current.*, base.py): if the feedback message carries the boards' current
+readings (fields current.steer_field / current.drive_field, default steer_current /
+drive_current, raw counts, as the C++ wheel_sensor_node's WheelEncoders does), they are
+converted with joints.<j>.current_scale / current_offset (or current.scale / offset) and
+published in WheelFeedback. A message type without those fields: no current (NaN).
+
 Startup guard (startup_guard, default true): mobility_can publishes all-zero values before
 any wheel MCU has answered, so a wheel's data is ignored until its first message with a
 non-zero raw field (docs/WHEEL_FEEDBACK.md §8). Until then that wheel is not published and
@@ -94,6 +100,8 @@ class CanAdapter(AdapterBase):
         self.zero_frames = {w: 0 for w in WHEELS}
         self.last_step = None
         self.estop = False
+        self.cur_fields = (p("current.steer_field", "steer_current"),
+                           p("current.drive_field", "drive_current"))
 
         self.create_subscription(Bool, C.ESTOP, self._on_estop, C.STATE_SUB)
         self.zero_param = p("zero_steer", "")
@@ -161,6 +169,13 @@ class CanAdapter(AdapterBase):
                          None if imu is None else float(imu) * self.imu_scale)
             self.src_time[f"{w}_steer"] = now
             got.append(f"{w}_steer")
+        # motor currents, raw counts (only message types that carry them)
+        # (a WheelEncoders-style frame says with has_motor whether they are filled)
+        has_cur = bool(getattr(msg, "has_motor", True))
+        for j, name in ((f"{w}_steer", self.cur_fields[0]), (f"{w}_drive", self.cur_fields[1])):
+            raw = field(msg, name, w) if (name and has_cur) else None
+            if raw is not None:
+                self.set_current_raw(j, raw, now)
         if dq is not None:
             self.vel_est[w].add(t, dq)
             self.src_time[f"{w}_drive"] = now

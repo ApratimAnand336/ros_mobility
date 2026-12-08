@@ -58,6 +58,18 @@ def _norm(a):
 @dataclass
 class SlopeEstimatorConfig:
     tau: float = 1.0                # s, how slowly the accelerometer corrects the gyro
+    # Standing still, the accelerometer reads gravity even when the slip detector objects
+    # (it judges slip against THIS estimate: a bad start, e.g. a knock at power-on, would
+    # otherwise flag slip forever and never be corrected). Trust while slipping but still.
+    still_speed: float = 0.03       # m/s, wheel-derived body speed counted as standing
+    still_trust: float = 0.5
+    still_mag_tol: float = 0.03     # ... and only if |f| (filtered over still_tau) is
+                                    # within 3 % of G for still_time: a body accelerating
+                                    # while its wheels are still (a slide) changes |f|
+    still_tau: float = 1.0          # s, filter for that test (rides out vibration)
+    still_time: float = 1.0         # s
+    still_jump: float = 0.5         # m/s^2, and no sample while the fast-filtered f is
+                                    # this far from the slow one (a change under way)
     filter_tau: float = 0.1         # s, low-pass on f and on v_body (the same filter)
     compensate_accel: bool = True   # remove the rover's own acceleration (wheel speed)
     max_mismatch: float = 0.15      # skip the correction if ||g_meas| - G| / G is above this
@@ -77,6 +89,8 @@ class SlopeEstimator:
         self.v_lp_prev = None
         self.trust = 0.0
         self.a_own = (0.0, 0.0, 0.0)
+        self.f_still = None
+        self.t_still = 0.0
 
     @property
     def ready(self):
@@ -120,9 +134,19 @@ class SlopeEstimator:
         g_meas = tuple(ao - f for ao, f in zip(self.a_own, self.f_lp))
         n = _norm(g_meas)
         trust = 1.0
-        if slipping or n < 1e-6 or abs(n - G) / G > c.max_mismatch \
-                or _norm(self.a_own) > c.max_accel:
+        still = v_body is not None and math.hypot(v_body[0], v_body[1]) < c.still_speed
+        b = dt / (c.still_tau + dt)
+        self.f_still = tuple(accel) if self.f_still is None else \
+            tuple(fs + b * (f - fs) for fs, f in zip(self.f_still, accel))
+        if still and abs(_norm(self.f_still) - G) / G < c.still_mag_tol:
+            self.t_still += dt
+        else:
+            self.t_still = 0.0
+        if n < 1e-6 or abs(n - G) / G > c.max_mismatch or _norm(self.a_own) > c.max_accel:
             trust = 0.0
+        elif slipping:
+            settled = _norm(tuple(a_ - b_ for a_, b_ in zip(self.f_lp, self.f_still))) < c.still_jump
+            trust = c.still_trust if self.t_still >= c.still_time and settled else 0.0
         self.trust = trust
         if trust > 0.0:
             k = trust * dt / (c.tau + dt)

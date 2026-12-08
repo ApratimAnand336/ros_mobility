@@ -19,6 +19,15 @@ Per-joint mapping is pure config (`joints.<canonical>.*` in the domain yaml):
         cmd_sign: -1.0         # actuator sign (defaults to sign); real motors can
                                #   be wired opposite to their encoder
         field: position        # which JointState field holds the main quantity
+        current_scale: 0.01    # motor current sensor: A per raw count (0 = not calibrated,
+        current_offset: 512    #   not published); amps = scale * (raw - offset)
+
+Motor current (current.*; docs/DYNAMIC_PID.md section 11): adapters whose source reports a
+motor current call set_current_raw() (raw board counts) or set_current() (amps). It goes
+out in WheelModuleState.steer_current / drive_current while fresh (source_timeout), NaN
+otherwise. current.placement: motor (default; the sensor is in the motor lead) or supply
+(it sits in the driver's supply, so it reads about |duty| x motor current and nothing while
+braking: converted back as I / |u| above current.supply_min_duty, NaN below).
 """
 import math
 
@@ -84,6 +93,16 @@ class AdapterBase(Node):
         self.pos, self.vel = {}, {}
         self.src_time = {}          # joint -> time of its last source sample (ingest only)
         self.drive_pos, self.var, self.applied = {}, {}, {}
+        # motor current sensors (raw counts -> A), see the module docstring
+        self.cur, self.cur_time = {}, {}
+        self.cur_scale = {j: float(self._jparam(j, "current_scale",
+                                                C.param(self, "current.scale", 0.0)))
+                          for j in self.geo.joints}
+        self.cur_offset = {j: float(self._jparam(j, "current_offset",
+                                                 C.param(self, "current.offset", 0.0)))
+                           for j in self.geo.joints}
+        self.cur_placement = str(C.param(self, "current.placement", "motor")).lower()
+        self.cur_supply_min = float(C.param(self, "current.supply_min_duty", 0.2))
         self.new_joints = set()     # joints with a new measurement since the last publish
         self.mod_seq = {w: 0 for w in self.geo.names}
         self.fb_seq = 0
@@ -97,6 +116,42 @@ class AdapterBase(Node):
         self.create_subscription(JointState, C.EFFORT_CMD, self._on_effort, 10)
         self.js_pub = self.create_publisher(JointState, C.JOINT_STATES, 10)
         self.wf_pub = self.create_publisher(WheelFeedback, C.WHEEL_FEEDBACK, 10)
+
+    def _jparam(self, joint, key, default):
+        got = self.get_parameters_by_prefix(f"joints.{joint}")
+        return got[key].value if key in got and got[key].value is not None else default
+
+    # -- motor current ----------------------------------------------------------
+    def current_from_raw(self, joint, raw):
+        """Raw sensor counts -> motor current in A (None if this joint is not calibrated)."""
+        sc = self.cur_scale.get(joint, 0.0)
+        if raw is None or sc == 0.0:
+            return None
+        return sc * (float(raw) - self.cur_offset.get(joint, 0.0))
+
+    def set_current_raw(self, joint, raw, when=None):
+        self.set_current(joint, self.current_from_raw(joint, raw), when)
+
+    def set_current(self, joint, amps, when=None):
+        """A new current sample (A, the sensor's reading). Supply placement is converted to
+        motor current here (needs the applied duty)."""
+        if amps is None or not math.isfinite(amps):
+            return
+        if self.cur_placement == "supply":
+            u = abs(self.applied.get(joint, 0.0))
+            if u < self.cur_supply_min:
+                return
+            amps = math.copysign(abs(amps) / u, self.applied.get(joint, 0.0))
+        self.cur[joint] = float(amps)
+        self.cur_time[joint] = when or self.get_clock().now()
+
+    def _current_out(self, j, now):
+        t = self.cur_time.get(j)
+        if t is None:
+            return None
+        if self.source_timeout > 0.0 and (now - t).nanoseconds * 1e-9 > self.source_timeout:
+            return None
+        return self.cur.get(j)
 
     # -- effort in -----------------------------------------------------------
     def _on_effort(self, msg):
@@ -202,6 +257,7 @@ class AdapterBase(Node):
         new = self.new_joints if new is None else set(new)
         present = set(names)
         modules = []
+        t_now = self.get_clock().now()
         for w in self.geo.names:
             s, d = f"{w}_steer", f"{w}_drive"
             if s not in present and d not in present:
@@ -227,7 +283,9 @@ class AdapterBase(Node):
                 drive_position=self.drive_pos.get(d, nan) if d in present else nan,
                 drive_velocity=vel.get(d, nan) if d in present else nan,
                 steer_position_variance=self.var.get(s), drive_velocity_variance=self.var.get(d),
-                steer_effort=self.applied.get(s), drive_effort=self.applied.get(d)))
+                steer_effort=self.applied.get(s), drive_effort=self.applied.get(d),
+                steer_current=self._current_out(s, t_now),
+                drive_current=self._current_out(d, t_now)))
         if clear:
             self.new_joints = set()
         self.fb_seq += 1

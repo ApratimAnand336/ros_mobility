@@ -1,0 +1,42 @@
+# ros_mobility TEST BED parameters (tools/testbed, docs/TESTBED.md). Loaded as
+# extra_params on top of geometry/common/unity/unity_effort + the link preset.
+# Everything the dynamic-PID / CBF branch has built, switched on, with the hardware
+# numbers known on 2026-12-08:
+#   steering: PG36M555-19.2K (19.2:1 planetary) + 30:1 self-locking worm = 576:1,
+#     rated 2.5 A; ke 0.0204 V s/rad, R 1.92 ohm estimated from the rated point, efficiency
+#     0.32 (planetary 0.8 x worm 0.4) -> ~47 N m stall, ~2.0 rad/s no-load at the pivot.
+#     Unity's steering is set to the same numbers by TestBedManager (and the worm lock).
+#   drive: still the placeholders (datasheet pending).
+#   current: an emulated sensor (1 A noise) in WheelFeedback, like the boards' sensors.
+unity_adapter:
+  ros__parameters:
+    steer_motor: {v_bus: 24.0, gear_ratio: 576.0, kt: 0.0204, ke: 0.0204, resistance: 1.92, efficiency: 0.32, max_torque: 60.0}
+    current_sim.enabled: true
+    current_sim.noise: 1.0          # A, the elec team's figure
+    current_sim.offset_err: 0.0
+    current_sim.scale_err: 0.0
+    current_sim.quant: 0.05         # A per count
+
+wheel_controller:
+  ros__parameters:
+    steer_motor: {v_bus: 24.0, gear_ratio: 576.0, kt: 0.0204, ke: 0.0204, resistance: 1.92, efficiency: 0.32, max_torque: 60.0}
+    # steering ~4x slower than the sims assumed: feedforward = 1 / no-load speed
+    # (gains x0.3 and a 0.5 deg deadzone were tried: no better, tracking worse; the gains
+    # stay the sim's until the autotuner is run on the real motor model)
+    steer: {kr: 0.49}
+    # CBF safety filter: heat (measured current), roll-away, traction; parked supervisor
+    stall.enabled: true
+    stall.method: cbf
+    stall.report_rate: 20.0
+    stall.steer.i_cont: 2.5         # A, the steering motor's rating
+    stall.steer.i_peak: 7.5         # A, 3x for short bursts (placeholder)
+    stall.steer.tau_th: 60.0
+    # slope term (IMU) + slip detector (feeds the traction rule)
+    slope_ff.enabled: true
+    slope_ff.k_slope: 0.548
+    slope_ff.cg_height: 0.25
+    slip.enabled: true
+
+swerve_kinematics:
+  ros__parameters:
+    max_wheel_turn_rate: 1.4        # rad/s, below the real steering's ~2 rad/s top speed

@@ -706,6 +706,37 @@ recorded; 11 runs):
 **False alarms in Unity: 0 in 10 runs. The deliberate overload: caught, backed down to flat
 ground, no rolling away.**
 
+## 7g. Review of the stall guard (2026-12-05): retreat capped and off, hardware questions first
+
+An outside review of §7e-7f. Checked against the code:
+
+1. **The retreat reversed with no knowledge of what is behind the rover** (up to 2 m,
+   whatever it had driven; it stopped early only when a wheel stalled, i.e. after hitting
+   something). Fixed: `RetreatConfig.cap_to_driven` (default true) never backs further than
+   the net ground driven forward under the current drive command (`WheelController.driven`,
+   reset when the command is ~0; rolling back counts negative), so only over ground just
+   crossed; if that is ~0 it holds at once. The node now keeps the retreat **off unless
+   `stall.retreat.enabled: true`** (Unity tests): on the rover the planner or rear perception
+   should own or approve reverse motion; the alarm-only mode holds the rover and reports.
+   Tests: 2 new (cap = the ground driven; cap 0 on an immediate overload); 140 pass.
+   `tools/stall_fp_sim.py` (400 normal + 200 overload): 0 false alarms, 98 % caught, as before.
+2. **Braking current can exceed the stall current.** Rolling backwards while the duty
+   pushes forward, back-EMF adds to the supply: i = (u V + ke G |w|) / R. With the
+   placeholders (ke G = 1.5 V per wheel rad/s) at full duty: 48 A stalled, ~51 A at
+   0.1 m/s rollback, ~58 A at 0.5 m/s. Accepted on purpose (the alternative is a
+   roll-away); it lasts only while the rover is being stopped. The heat model already counts
+   it (the current estimate is signed). Needs a heat check on the real motors (Q26a).
+3. **The driver may defeat "never limit braking".** The roll-away rule assumes the SmartElex
+   delivers whatever current the brake needs and brakes (not coasts) at zero duty. If it
+   has its own current limit or thermal trip, a hold can fail in hardware whatever the
+   code does, and only the motor windings have a heat model here. Q26 (b) and (c) are now
+   marked **first priority**; a self-locking gearbox (c) would remove most of the parked-
+   slope problem and is the cheapest question to answer.
+4. Placeholders (10 A / 30 A / 60 s, 24 V fixed, no driver model): already in Q26.
+5. Too many modes (stall, probe, blocked, retry, overload, retreat, hold): to be addressed
+   on a new branch by splitting constraints (control barrier functions on heat, current,
+   roll-away) from decisions (probe/retreat to the planner).
+
 ## 8. Known discrepancies (must be resolved before anything runs on the rover)
 
 1. **IMU on the rover unknown** (Q25): type, mounting, axes, rate, stamps. The code assumes
@@ -848,34 +879,134 @@ Next steps:
 5. Optional: the slip detector in plain floats (30 -> ~8 us per tick), only if the rover
    computer turns out slow.
 
-## 7g. Review of the stall guard (2026-12-05): retreat capped and off, hardware questions first
+## 10. CBF safety filter: one generic layer in place of the stall guard's modes (branch `cbf-filter`, 2026-12-05)
 
-An outside review of §7e-7f. Checked against the code:
+**Why.** The team wants something generic instead of scenario-specific modes (stall,
+probe, blocked, retry, overload, retreat, hold). Split the job: the PID (+ feedforward)
+proposes a duty; a **safety filter** applies the closest duty that satisfies every
+safety rule; **decisions** (retreat, retry) go to the planner.
 
-1. **The retreat reversed with no knowledge of what is behind the rover** (up to 2 m,
-   whatever it had driven; it stopped early only when a wheel stalled, i.e. after hitting
-   something). Fixed: `RetreatConfig.cap_to_driven` (default true) never backs further than
-   the net ground driven forward under the current drive command (`WheelController.driven`,
-   reset when the command is ~0; rolling back counts negative), so only over ground just
-   crossed; if that is ~0 it holds at once. The node now keeps the retreat **off unless
-   `stall.retreat.enabled: true`** (Unity tests): on the rover the planner or rear perception
-   should own or approve reverse motion; the alarm-only mode holds the rover and reports.
-   Tests: 2 new (cap = the ground driven; cap 0 on an immediate overload); 140 pass.
-   `tools/stall_fp_sim.py` (400 normal + 200 overload): 0 false alarms, 98 % caught, as before.
-2. **Braking current can exceed the stall current.** Rolling backwards while the duty
-   pushes forward, back-EMF adds to the supply: i = (u V + ke G |w|) / R. With the
-   placeholders (ke G = 1.5 V per wheel rad/s) at full duty: 48 A stalled, ~51 A at
-   0.1 m/s rollback, ~58 A at 0.5 m/s. Accepted on purpose (the alternative is a
-   roll-away); it lasts only while the rover is being stopped. The heat model already counts
-   it (the current estimate is signed). Needs a heat check on the real motors (Q26a).
-3. **The driver may defeat "never limit braking".** The roll-away rule assumes the SmartElex
-   delivers whatever current the brake needs and brakes (not coasts) at zero duty. If it
-   has its own current limit or thermal trip, a hold can fail in hardware whatever the
-   code does, and only the motor windings have a heat model here. Q26 (b) and (c) are now
-   marked **first priority**; a self-locking gearbox (c) would remove most of the parked-
-   slope problem and is the cheapest question to answer.
-4. Placeholders (10 A / 30 A / 60 s, 24 V fixed, no driver model): already in Q26.
-5. Too many modes (stall, probe, blocked, retry, overload, retreat, hold): to be addressed
-   on a new branch by splitting constraints (control barrier functions on heat, current,
-   roll-away) from decisions (probe/retreat to the planner).
+**Control barrier function (CBF).** Each rule is B(x) >= 0 and the duty must keep
+dB/dt >= -alpha B. The filter solves min (u - u_nom)^2 + rho s^2 with hard rules exact and
+soft rules relaxed by slack s. One duty per joint and rules affine in u: a clamp, no solver.
+Code: `mobility_core/dynamic/cbf.py` (CbfFilter, same interface as StallGuard plus
+`post(joint, u)`, called by WheelController after the drive PID). Node: `stall.method: cbf`
+(default `guard`); retreat is always off with it.
 
+- **Heat (soft, every joint):** B = 1 - h with dh/dt = ((i/i_cont)^2 - h)/tau_th gives
+  |i| <= i_cont sqrt(h + k (1 - h)), k = (i_peak/i_cont)^2: i_peak cold, i_cont at h = 1,
+  below i_cont over budget (it cools). One formula replaces "i_peak until heat_warn, then
+  linear". As a duty window (always contains 0) it goes to the PID as u_lim.
+- **Roll-away (hard, drives asked to move):** B = s w + w_back (s commanded direction,
+  w_back 0.4 rad/s). With dw/dt = b0 u - a w + d (b0 = K/tau, a = 1/tau from the autotuner;
+  d from a 2-state observer, wo 15): s(b0 u - a w_hat + d_hat) >= -alpha_r (s w_hat + w_back),
+  alpha_r 3/s: a minimum push. Replaces "never limit braking": heat gives way only as far as
+  roll-away needs.
+- **One report** ("cannot progress", `/mobility/stall`): cause `overload` = the hard rule
+  needed slack (more than the heat budget or full duty) for t_conflict 0.3 s; cause
+  `limited` = a limit binds and averaged progress < 25 % of the command for 2 s. Cleared when
+  the command stops. No probe, retry, blocked current or retreat.
+
+**Harness** (`tools/stall_fp_sim.py --method cbf`, same seeds as the guard; 3 seed sets,
+1200 normal drives, ~600 overloads; guard numbers with its retreat):
+
+| | stall guard | CBF filter |
+|---|---|---|
+| false alarms, normal driving | 0 | **0** |
+| overloads detected | 98-98.5 % | **100 %** |
+| steep climbs 30-40 deg: heat at the alarm (median) | 1.43 (over budget) | **0.86-0.89** (max 0.99) |
+| steep climbs: time to alarm (median) | 24-27 s | 18-21 s |
+| steep climbs: rolled back before the alarm (max) | 0.09 m (0.20 m without retreat) | 0.07 m |
+| load above stall torque: time to alarm / rolled back (median) | 1.15 s / 0.7 m | 1.33 s / 0.8 m |
+| walls and curbs reported | 1-3 % | 25-30 % (by design: "cannot get past" goes to the planner) |
+
+Above stall torque nothing holds the rover (any controller); the roll-back is mostly before
+the command. t_conflict was 1.0 s at first (alarm 1 s late for a physically impossible
+demand); 0.3 s keeps 0 false alarms. Unit tests: 4 new (144 pass).
+
+**Unity** (lockstep, rover link, 10 fps):
+
+| run | result |
+|---|---|
+| flat demo, default ratings | **PASS, 0 reports** |
+| 25 deg ramp, ratings lowered (6/15 A, 8 s; as the guard's `tp_s25`) | overload reported on all four drives at heat 0.62-0.95; stop on slope mean -0.07 cm/s, **hold drift 0.9 cm** (guard + retreat: backed down, drift 34 cm); drive chatter 4x lower. Demo FAIL as expected (it cannot climb) |
+
+**Wrong model (robustness sweep, `log/dynamic_tests/cbf_sweep/`):** b0 x0.5/0.7/1.4/2,
+a (= 1/tau) x0.5/2, and b0 x0.5 with a x2 and b0 x2 with a x0.5; 2 seed sets each (16 runs,
+6400 normal drives, ~3200 overloads): **0 false alarms and 100 % detection in every run.**
+A too-high b0 makes the steep-climb alarm earlier (median 14-16 s vs 18-20 s, heat at the
+alarm 0.75-0.79) and the roll-back 0; a too-low b0 or a too-high a leaves up to 0.09 m. The
+observer absorbs the model error into d_hat, so the rule's sign stays right; the size of the
+error only moves when it fires.
+
+**Parked supervisor (2026-12-05, the user's call).** Nothing can limit a parked hold on a
+slope without rolling the rover (and the elec team says the drive is PWM only, with no
+current setting), so a hold that overheats is handed to a supervisor:
+- Detection: a parked drive holding above i_cont with heat >= heat_hold (0.9) for 1 s
+  (`hot_holds()`; CbfFilter state `hold_hot`; the guard's `hold_hot` with the same heat).
+- **Alarm, always:** ERROR log "PARKED ON A SLOPE, MOTORS OVERHEATING", ERROR diagnostic
+  `mobility/drive_overload`, `/mobility/stall` `overload.kind = parked_hot`.
+- **Retrace** (`stall.park_retrace.enabled`, default true with the guard or the filter;
+  `RetreatConfig` speed 0.1 m/s, 2 m, 20 s): only if the hold pushes the way the rover last
+  drove (it came UP that way, so retracing goes down), never further than the ground just
+  driven over (and that ground is used up, so a second alarm does not retrace it again),
+  steering held as it was; stops when the load drops under 0.8 i_cont (gentler ground), at
+  the limits, or if a wheel stalls; then holds. Otherwise it does not move and the alarm
+  says why ("retracing would go uphill", "no path just driven").
+- The alarm stays up until a drive command arrives (operator or planner acknowledges), also
+  mid-retrace: a command always takes over.
+- Tests (3 new, 147 pass): drove 2.5 m up 30 deg, parked: alarm at heat 0.9, retraced 2 m
+  back to the flat (both CbfFilter and the guard); drove down and parked: alarm, no move
+  ("uphill"); retrace off: alarm only. Harness unchanged (CBF 0 / 100 %, guard 0 / 98 %).
+- Caveat: no perception behind the rover; it only re-crosses ground it has just crossed.
+
+**Unity batch (2026-12-05, 19 runs; `log/dynamic_tests/cbf_batch.sh`, `side_batch.sh`, configs
+`c_*.yaml`):**
+
+| run | reports | result |
+|---|---|---|
+| flat demo x2 more, rover_now (20 Hz), b0 x0.5 (55), b0 x2 (220) | **0 in 5** | PASS 2; others FAIL only explicit_aim 3.03-3.96 deg (PID alone 2.80-4.27); drive heat <= 0.10 |
+| crab on 25 deg ramp; 15 deg side slope | 0 | PASS, PASS |
+| 25 deg ramp, ratings lowered (c_tp x1, c_park, b0 x0.5, b0 x2) | overload, all 4 drives | reported at heat 0.57-0.96; then parked hot -> parked supervisor alarmed and retraced downhill every time: ended on gentler ground (3) or at the 2 m cap (1); acknowledged by the next command |
+| 25 deg side slope, CBF x2 | overload + parked_hot | FAIL crab_on / final_stop: crabbing across 25 deg takes the drives over the placeholder 10 A rating (heat 1.0-1.4); the filter limits them. PID alone (no limit) passes that crab and fails only hold_on_side rocking; guard FAILs crab_up (heat 2.1) |
+| 1 m wall, full grip: CBF and guard | - | **both flip (pitch 89 deg)**, as with no protection; the earlier guard run blk_wall_on flipped too (not reported before). Needs the tipping rule |
+| 1 m wall low grip; 15 cm curb | overload / limited | no flip, not climbed; heat <= 0.85 |
+
+Measurement bug fixed: at the end of a run Unity resets the scene while sim time is frozen;
+`stall_report.py` read those samples as a roll-over. It now drops the frozen tail (the side
+slope runs peak at 30 deg roll, no roll-over).
+
+**Open (before it could replace the guard):**
+1. Parked holds are still not *limited* (they cannot be without rolling); the supervisor
+   above alarms and retraces. A self-locking gearbox or a brake (Q26c) would remove this.
+2. On a wall it keeps pushing at i_cont until the planner stops it (the guard dropped to
+   5 A). Safe by definition of i_cont, but wasteful. A grippy wall still FLIPS the rover
+   with either method: tipping rule needed.
+2b. The CBF heat curve takes current away earlier than the guard's (at h 0.9: 13 A vs 20 A),
+   so with the placeholder 10 A rating a 25 deg side-slope crab falls behind. Re-check with
+   the real ratings before tuning the curve.
+3. Roll-away depends on b0, tau and the observer: the x0.5-x2 sweep above passed; still to
+   do in Unity with a perturbed b0.
+4. The current is still estimated (+/-30 %): Q26.
+5. Next rules to add: tipping (pitch/roll, couples the four wheels: a real 8-variable QP),
+   traction (slip).
+
+
+## 11. Measured current, traction rule, real steering, Unity test bed (2026-12-08)
+
+- **Measured current** (boards' current sensors, WheelEncoders `steer_current` /
+  `drive_current`): `mobility_hw` scales them (`joints.<j>.current_scale/offset`,
+  `current.placement` motor|supply) into WheelFeedback; the CBF heat rule low-passes the
+  sensor (0.2 s), falls back to the model when it is stale (0.3 s), reports a sensor/model
+  mismatch (> max(2 A, 50 %) for 3 s) and learns k = measured / model (0.5-2) to scale
+  the duty window.
+- **Traction rule** (CBF, drive wheels): keeps each wheel within
+  max(0.3 |w_ground|, 1.5 rad/s) of the ground speed under it (slip detector); a cap on
+  the push, merged into the duty window. Roll-away beats it; "slipping, cannot hold" when
+  the rover slides back against the command for 1 s. `tools/traction_sim.py`: on sand
+  +7 % distance, 6x less time past the slip peak, 3x less sinkage; 1-2 % false limiting.
+- **Real steering**: PG36M555-19.2K + 30:1 self-locking worm = 576:1 (to confirm), ~47 N m
+  stall, ~2 rad/s no-load; in Unity it turns ~0.6 rad/s under tyre scrub. The sim's
+  steering gains predate it: retune (autotuner) before trusting steering times.
+- **Gravity estimate fix**: see TESTBED.md (a still rover re-levels while slip is flagged).
+- **Test bed**: docs/TESTBED.md, `tools/testbed/run_testbed.sh`.
